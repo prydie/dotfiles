@@ -590,40 +590,75 @@ This stores/loads:
 ## Bluetooth headsets (A2DP only)
 
 [config/wireplumber/wireplumber.conf.d/51-bluetooth-no-headset-autoswitch.conf](config/wireplumber/wireplumber.conf.d/51-bluetooth-no-headset-autoswitch.conf)
-turns off WirePlumber's automatic switch to the HSP/HFP headset profile, so
-Bluetooth devices stay on A2DP.
+keeps Bluetooth audio devices on A2DP and off the HSP/HFP headset profile.
 
-WirePlumber normally switches a Bluetooth device to the headset profile as soon
-as an application opens its microphone. That profile carries audio over a SCO
-link, and each switch renegotiates the link while audio is streaming. An
-application that holds the microphone open pins the device in the headset
-profile. Chrome does this — it can leave capture streams running after a call
-ends — and WirePlumber then persists the headset profile as both the default
-and the profile to restore *after* a call:
+The headset profile carries audio over a SCO link at a fraction of A2DP's
+bandwidth, so playback over it is narrowband and stutters. Renegotiating the
+link while audio is streaming drops the transport, which freezes a call in
+progress and logs:
 
 ```
-~/.local/state/wireplumber/default-profile        bluez_card...=headset-head-unit
-~/.local/state/wireplumber/bluetooth-autoswitch   saved-headset-profile:...=headset-head-unit
+spa.bluez5: Failure in Bluetooth audio transport /org/bluez/hci1/dev_.../fd0
 ```
 
-The device never returns to A2DP, every later connection starts in the headset
-profile, and playback stutters badly in video calls.
+The file sets two things, because either one alone still leaves a device on
+HSP/HFP:
 
-The trade-off is that Bluetooth microphones are unavailable. Pick a built-in or
-USB microphone for calls.
+| Setting | Effect |
+| --- | --- |
+| `bluetooth.autoswitch-to-headset-profile = false` | WirePlumber does not move a device to the headset profile when an application opens its microphone. |
+| `device.profile.priority.rules` | A Bluetooth card starts in A2DP. |
 
-To recover a device already stuck in the headset profile, clear the persisted
-state and reconnect:
+The profile priority matters because a stored profile outlives the
+auto-switch setting. Selecting the earbuds as the microphone — in GNOME
+Settings, or in a call application — is an explicit profile change, so
+WirePlumber writes it to `~/.local/state/wireplumber/default-profile`:
+
+```
+[default-profile]
+bluez_card.10_D9_A2_45_35_C5=headset-head-unit
+```
+
+WirePlumber restores a stored profile ahead of any preference, because the
+`device/find-stored-profile` hook runs before `device/find-preferred-profile`
+and the first hook to select a profile wins. With the auto-switch off, nothing
+moves the card back to A2DP, so every later connection starts on the headset
+profile. Disabling the auto-switch on its own is therefore worse than leaving
+it on: the default at least returns the device to A2DP when the microphone
+closes.
+
+The trade-off is that Bluetooth microphones are unavailable. Select a built-in
+or USB microphone for calls. A device on A2DP publishes no source, so the
+earbuds do not appear in an application's input list and cannot be selected by
+accident.
+
+### Recovering a device stuck in the headset profile
+
+A stored profile must be cleared while WirePlumber is stopped. A running
+WirePlumber holds the state in memory and writes it back over any edit.
 
 ```bash
 systemctl --user stop wireplumber
-sed -i '/<card-name>/d' ~/.local/state/wireplumber/default-profile \
-                        ~/.local/state/wireplumber/bluetooth-autoswitch
+sed -i '/<card-name>/d' ~/.local/state/wireplumber/default-profile
 systemctl --user start wireplumber
 bluetoothctl disconnect <mac> && bluetoothctl connect <mac>
 ```
 
-Check the result with `wpctl status`; the device should report an A2DP profile.
+Confirm the result rather than assuming it. `wpctl status` names the device but
+not its profile; read the profile off the sink:
+
+```bash
+wpctl inspect @DEFAULT_AUDIO_SINK@ | grep -E 'bluez5.profile|factory.name'
+```
+
+A recovered device reports `api.bluez5.profile = "a2dp-sink"`. A device still
+on the headset profile reports `headset-head-unit`, and its factory is
+`api.bluez5.sco.sink`.
+
+Restarting WirePlumber replaces every node, so an application that holds a
+node ID goes silent while the graph looks correct. Slack does this: its streams
+stay linked and `running`, but "Test speaker" plays nothing. Select the output
+device again in the application to make it re-open the node.
 
 ## Kubernetes installers (no `curl | bash`)
 
