@@ -607,7 +607,7 @@ HSP/HFP:
 | Setting | Effect |
 | --- | --- |
 | `bluetooth.autoswitch-to-headset-profile = false` | WirePlumber does not move a device to the headset profile when an application opens its microphone. |
-| `device.profile.priority.rules` | A Bluetooth card starts in A2DP. |
+| `device.profile.priority.rules` | A Bluetooth card starts in A2DP, on the SBC XQ codec. |
 
 The profile priority matters because a stored profile outlives the
 auto-switch setting. Selecting the earbuds as the microphone — in GNOME
@@ -659,6 +659,32 @@ Restarting WirePlumber replaces every node, so an application that holds a
 node ID goes silent while the graph looks correct. Slack does this: its streams
 stay linked and `running`, but "Test speaker" plays nothing. Select the output
 device again in the application to make it re-open the node.
+
+### Two faults these settings do not fix
+
+**The `opus_g` codec plays nothing.** The generic `a2dp-sink` profile
+negotiates the best codec a device offers, and Pixel Buds Pro 2 offer `opus_g`,
+Google's vendor Opus. PipeWire negotiates it and every signal looks correct --
+the sink node is `running`, `pw-top` shows frames moving with no errors, the
+journal is clean -- and the earbuds play silence. A healthy graph is not
+evidence of audible sound. PipeWire has no property for excluding a single
+codec, so the priority list names the `a2dp-sink-sbc_xq` profile ahead of the
+generic one to pin the codec.
+
+**A device can offer no A2DP profile at all.** Pixel Buds Pro 2 support
+multipoint, and when a phone holds the A2DP link the earbuds sometimes present
+only `off` and the three `headset-head-unit` profiles to this laptop. A profile
+priority can only choose from what BlueZ advertises, so WirePlumber lands on
+HSP/HFP and playback buzzes. Check what is on offer before blaming the
+configuration:
+
+```bash
+pw-dump | jq -r '.[] | select(.info.props."device.api" == "bluez5")
+  | .info.params.EnumProfile[]? | "\(.index)\t\(.name)\t\(.available)"'
+```
+
+Reconnecting the device restores A2DP. Disconnecting the phone, or turning
+multipoint off in the Pixel Buds app, stops it recurring.
 
 ## Kubernetes installers (no `curl | bash`)
 
