@@ -1491,6 +1491,40 @@ tools::github_release_url() {
   fi
 }
 
+# Pinned TLA+ tooling. Bump a version and its SHA-256 together; an empty
+# checksum (an unpinned override) skips verification with a warning.
+TLA_TOOLS_PINNED_VERSION="v1.7.4"
+TLA_TOOLS_PINNED_SHA256="936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88"
+APALACHE_PINNED_VERSION="0.62.4"
+APALACHE_PINNED_SHA256="b781b53bba32fac14ac2e02b0332e1dc2edc64cb7b850c0608d8142cc7aa2ef4"
+TLAPS_PINNED_VERSION="1.5.0"
+TLAPS_PINNED_RELEASE_TAG="202210041448"
+TLAPS_PINNED_SHA256="ebb7a3f271bdb564f74cb0a2767ef7b9ff7045621a9be7c50d363a03c2e6f08a"
+
+tools::verify_sha256() {
+  local file expected
+  file="$1"
+  expected="$2"
+
+  if [ -z "${expected}" ]; then
+    log::f "No pinned SHA-256 for ${file}; skipping checksum verification"
+    return 0
+  fi
+  if ! printf '%s  %s\n' "${expected}" "${file}" | sha256sum -c - >/dev/null 2>&1; then
+    log::e "SHA-256 mismatch for ${file}; expected ${expected}"
+    return 1
+  fi
+}
+
+# An install is current only when its stamp records the requested version, so
+# bumping a pin upgrades an existing install without TLA_*_FORCE.
+tools::install_is_current() {
+  local stamp version
+  stamp="$1"
+  version="$2"
+  [ -f "${stamp}" ] && [ "$(cat "${stamp}")" = "${version}" ]
+}
+
 tools::write_tla_java_wrapper() {
   local name main_class wrapper
   name="$1"
@@ -1532,18 +1566,26 @@ tools::write_tla2tools_wrapper() {
 }
 
 tools::install_tla2tools() {
-  local version install_root jar url tmp
-  version="${TLA_TOOLS_VERSION:-latest}"
+  local version sha256 install_root jar stamp url tmp
+  version="${TLA_TOOLS_VERSION:-${TLA_TOOLS_PINNED_VERSION}}"
+  sha256=""
+  [ "${version}" = "${TLA_TOOLS_PINNED_VERSION}" ] && sha256="${TLA_TOOLS_PINNED_SHA256}"
+  sha256="${TLA_TOOLS_SHA256:-${sha256}}"
   install_root="${TLA_TOOLS_HOME:-${HOME}/.local/opt/tlaplus}"
   jar="${install_root}/tla2tools.jar"
+  stamp="${install_root}/.version"
   url="$(tools::github_release_url "tlaplus/tlaplus" "${version}" "tla2tools.jar")"
 
-  if [ -f "${jar}" ] && [ "${TLA_TOOLS_FORCE:-0}" != "1" ]; then
-    log::f "TLA+ tools jar already installed at ${jar}"
+  if [ -f "${jar}" ] && tools::install_is_current "${stamp}" "${version}" && [ "${TLA_TOOLS_FORCE:-0}" != "1" ]; then
+    log::f "TLA+ tools ${version} already installed at ${jar}"
   else
-    log::f "Installing TLA+ tools jar from ${url}"
+    log::f "Installing TLA+ tools jar ${version} from ${url}"
     tmp="$(mktemp)" || return 1
     curl -fsSL -o "${tmp}" "${url}" || {
+      rm -f "${tmp}"
+      return 1
+    }
+    tools::verify_sha256 "${tmp}" "${sha256}" || {
       rm -f "${tmp}"
       return 1
     }
@@ -1553,6 +1595,7 @@ tools::install_tla2tools() {
       return 1
     }
     rm -f "${tmp}"
+    printf '%s\n' "${version}" > "${stamp}" || return 1
   fi
 
   tools::write_tla2tools_wrapper || return 1
@@ -1565,18 +1608,32 @@ tools::install_tla2tools() {
 }
 
 tools::install_apalache() {
-  local version install_root url tmp tarball
-  version="${APALACHE_VERSION:-latest}"
+  # Apalache >= 0.62.0 needs Java 21 and reads only strict JSON configuration.
+  local version sha256 install_root stamp url tmp tarball
+  version="${APALACHE_VERSION:-${APALACHE_PINNED_VERSION}}"
+  version="${version#v}"
+  sha256=""
+  [ "${version}" = "${APALACHE_PINNED_VERSION}" ] && sha256="${APALACHE_PINNED_SHA256}"
+  sha256="${APALACHE_SHA256:-${sha256}}"
   install_root="${APALACHE_HOME:-${HOME}/.local/opt/apalache}"
-  url="$(tools::github_release_url "apalache-mc/apalache" "${version}" "apalache.tgz")"
-
-  if [ -x "${install_root}/bin/apalache-mc" ] && [ "${APALACHE_FORCE:-0}" != "1" ]; then
-    log::f "Apalache already installed at ${install_root}"
+  stamp="${install_root}/.version"
+  if [ "${version}" = "latest" ]; then
+    url="$(tools::github_release_url "apalache-mc/apalache" latest "apalache.tgz")"
   else
-    log::f "Installing Apalache from ${url}"
+    url="$(tools::github_release_url "apalache-mc/apalache" "v${version}" "apalache-${version}.tgz")"
+  fi
+
+  if [ -x "${install_root}/bin/apalache-mc" ] && tools::install_is_current "${stamp}" "${version}" && [ "${APALACHE_FORCE:-0}" != "1" ]; then
+    log::f "Apalache ${version} already installed at ${install_root}"
+  else
+    log::f "Installing Apalache ${version} from ${url}"
     tmp="$(mktemp -d)" || return 1
     tarball="${tmp}/apalache.tgz"
     curl -fsSL -o "${tarball}" "${url}" || {
+      rm -rf "${tmp}"
+      return 1
+    }
+    tools::verify_sha256 "${tarball}" "${sha256}" || {
       rm -rf "${tmp}"
       return 1
     }
@@ -1587,6 +1644,7 @@ tools::install_apalache() {
       return 1
     }
     rm -rf "${tmp}"
+    printf '%s\n' "${version}" > "${stamp}" || return 1
   fi
 
   mkdir -p "${HOME}/.local/bin" || return 1
@@ -1594,9 +1652,14 @@ tools::install_apalache() {
 }
 
 tools::install_tlaps() {
-  local version release_tag install_root arch url tmp installer
-  version="${TLAPS_VERSION:-1.5.0}"
-  release_tag="${TLAPS_RELEASE_TAG:-202210041448}"
+  # 1.5.0 is the last tagged release; 1.6.0-pre is a rolling build whose
+  # asset is replaced in place, so it cannot be pinned by checksum here.
+  local version release_tag sha256 install_root arch url tmp installer
+  version="${TLAPS_VERSION:-${TLAPS_PINNED_VERSION}}"
+  release_tag="${TLAPS_RELEASE_TAG:-${TLAPS_PINNED_RELEASE_TAG}}"
+  sha256=""
+  [ "${version}" = "${TLAPS_PINNED_VERSION}" ] && sha256="${TLAPS_PINNED_SHA256}"
+  sha256="${TLAPS_SHA256:-${sha256}}"
   install_root="${TLAPS_HOME:-${HOME}/.local/opt/tlaps}"
   arch="$(uname -m)"
 
@@ -1616,6 +1679,10 @@ tools::install_tlaps() {
     tmp="$(mktemp -d)" || return 1
     installer="${tmp}/tlaps-inst.bin"
     curl -fsSL -o "${installer}" "${url}" || {
+      rm -rf "${tmp}"
+      return 1
+    }
+    tools::verify_sha256 "${installer}" "${sha256}" || {
       rm -rf "${tmp}"
       return 1
     }
