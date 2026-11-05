@@ -1329,6 +1329,66 @@ class RemoteServiceManagerTest(unittest.TestCase):
         claim.assert_not_called()
         sync.assert_not_called()
 
+    def test_run_prunes_before_measuring_free_space(self) -> None:
+        # A host whose disk filled with dead runs must be reclaimed by the run
+        # that would otherwise be refused for the space they hold.
+        host = ci.Host(name="box", ssh="box")
+        job = ci.Job(
+            key="Unit",
+            name="Unit",
+            timeout_minutes=None,
+            needs=[],
+            steps=[],
+            env={},
+            working_directory=None,
+            continue_on_error=False,
+            skipped_uses=[],
+            notes=[],
+        )
+        job.steps.append(
+            ci.Step(1, "test", "true", "bash", {}, None, False)
+        )
+        args = mock.Mock(
+            host=None,
+            workflow=None,
+            job=[],
+            changed=False,
+            filters=None,
+            base=None,
+            force=False,
+            take_workspace=False,
+            verbose=False,
+            parallel=None,
+            detach=False,
+        )
+        order = []
+        with (
+            mock.patch.object(ci, "resolve_host", return_value=host),
+            mock.patch.object(ci, "repo_root_of", return_value=Path("/repo")),
+            mock.patch.object(ci, "discover_workflow", return_value=Path("/repo/ci.yml")),
+            mock.patch.object(ci, "parse_workflow", return_value=[job]),
+            mock.patch.object(ci, "remote_root", return_value="/srv/ci"),
+            mock.patch.object(ci, "head_description", return_value="abc"),
+            mock.patch.object(ci, "check_remote_service_manager"),
+            mock.patch.object(
+                ci,
+                "prune_remote",
+                side_effect=lambda *_args: order.append("prune"),
+            ),
+            mock.patch.object(
+                ci,
+                "check_free_space",
+                side_effect=ci.Error("host is low on disk"),
+            ),
+            mock.patch.object(ci, "claim_workspace") as claim,
+        ):
+            with self.assertRaises(ci.Error):
+                ci.cmd_run(args)
+
+        # With the check mocking a refusal, prune must already have happened.
+        self.assertEqual(order, ["prune"])
+        claim.assert_not_called()
+
 
 class AttachedCommandOutcomeTest(unittest.TestCase):
     def setUp(self) -> None:
@@ -1538,6 +1598,28 @@ class PruneTest(unittest.TestCase):
         self.make_run("r2", finished=True, age_days=0)
         self.prune(keep=1, path=self.systemctl_state(None))
         self.assertTrue(crashed.exists())
+
+    def test_a_damaged_dispatch_unit_is_held_not_queried(self) -> None:
+        # `dispatch.unit` is a file on the box and may be truncated or
+        # written by something else. Its contents never reach `systemctl` as
+        # an argument, and a value that is not a ci-remote unit reads as
+        # live, exactly like a query the host cannot answer.
+        crashed = self.make_crashed_run("r1", age_days=30)
+        (crashed / "dispatch.unit").write_text("$(reboot)\n", encoding="utf-8")
+        self.make_run("r2", finished=True, age_days=0)
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        marker = self.root / "queried"
+        (bin_dir / "systemctl").write_text(
+            "#!/bin/sh\n"
+            f"printf '%s\\n' \"$*\" >> {marker}\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        (bin_dir / "systemctl").chmod(0o755)
+        self.prune(keep=1, path=bin_dir)
+        self.assertTrue(crashed.exists())
+        self.assertFalse(marker.exists(), "a damaged unit must not be queried")
 
     def test_prunes_a_crashed_run_that_recorded_only_a_pid(self) -> None:
         # Runs from before transient units recorded just a pid; a dead one
@@ -2589,6 +2671,34 @@ class SelectChangedJobsTest(unittest.TestCase):
         with self.assertRaises(ci.Error) as caught:
             self.select()
         self.assertIn("inline", str(caught.exception))
+
+    def test_a_non_default_predicate_quantifier_is_refused(self) -> None:
+        # `every` selects a different set of jobs than the `some` this runner
+        # evaluates, so choosing either would disagree with GitHub.
+        self.write(
+            ".github/workflows/pull-request.yaml",
+            GATED_WORKFLOW.replace(
+                "filters: .github/ci-filters.yaml",
+                "filters: .github/ci-filters.yaml\n        predicate-quantifier: every",
+            ),
+        )
+        with self.assertRaises(ci.Error) as caught:
+            self.select()
+        message = str(caught.exception)
+        self.assertIn("predicate-quantifier", message)
+        self.assertIn("every", message)
+
+    def test_the_default_predicate_quantifier_is_evaluated(self) -> None:
+        self.write(
+            ".github/workflows/pull-request.yaml",
+            GATED_WORKFLOW.replace(
+                "filters: .github/ci-filters.yaml",
+                "filters: .github/ci-filters.yaml\n        predicate-quantifier: some",
+            ),
+        )
+        self.write("src/new.go", "x\n")
+        selected, _, _ = self.select()
+        self.assertIn("Unit", selected)
 
     def test_a_gate_this_run_settled_carries_no_not_evaluated_note(self) -> None:
         # --changed evaluated the gate, so repeating "not evaluated here"

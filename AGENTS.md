@@ -31,7 +31,8 @@ Notes:
   anything else runs, because a job skipped here reads as a green GitHub
   would not give. Inline `with: filters:` blocks are refused (move them to a
   file), as are brace expansion, extglobs, POSIX classes and a `**` inside a
-  segment.
+  segment, and a `predicate-quantifier` other than `some` (only `some` is
+  evaluated here; another quantifier selects a different set of jobs).
 - The working tree is rsynced as-is, so there is no need to commit before
   testing. Gitignored paths stay local and are not deleted on the box.
 - Every `uses:` step is skipped (checkout, toolchain setup, cache restore). The

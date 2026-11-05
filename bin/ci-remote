@@ -1010,6 +1010,23 @@ def filters_path_for(repo_root: Path, jobs: list[Job], filters_arg: str | None) 
     return path
 
 
+def _refuse_foreign_quantifier(jobs: list[Job]) -> None:
+    """A changes job whose filters use another quantifier is not evaluated here.
+
+    --changed implements paths-filter's default `some` quantifier. Evaluating
+    a workflow that asked for `every` (or any other) would select a different
+    set of jobs than GitHub does, so it is refused instead of guessed.
+    """
+    for job in jobs:
+        quantifier = job.paths_filter_inputs.get("predicate-quantifier", "").strip()
+        if quantifier and quantifier != "some":
+            raise Error(
+                f"job {job.key} sets predicate-quantifier: {quantifier!r}, "
+                "which --changed does not implement (it evaluates the default "
+                "`some` quantifier); remove the input or select jobs with --job"
+            )
+
+
 def select_changed_jobs(
     repo_root: Path, jobs: list[Job], args
 ) -> tuple[list[Job], frozenset[str]]:
@@ -1019,6 +1036,7 @@ def select_changed_jobs(
     and GitHub Actions agree on what runs; each job's fate is printed before
     anything starts.
     """
+    _refuse_foreign_quantifier(jobs)
     filters_path = filters_path_for(repo_root, jobs, args.filters)
     filters = load_filters(filters_path)
     base_ref = args.base or "origin/main"
@@ -1930,8 +1948,12 @@ def render_prune(
             '  [ -e "$1/launching" ] && return 1\n'
             "  seen=0\n"
             '  if [ -e "$1/dispatch.unit" ]; then\n'
-            "    seen=1\n"
             '    unit=$(cat "$1/dispatch.unit" 2>/dev/null)\n'
+            '    case "$unit" in\n'
+            '      ci-remote-[0-9a-f]*.service) ;;\n'
+            '      *) return 1 ;;\n'
+            "    esac\n"
+            "    seen=1\n"
             "    state=$(systemctl --user show \"$unit\" "
             '--property=ActiveState --value 2>/dev/null) || return 1\n'
             '    [ -n "$state" ] || return 1\n'
@@ -2577,7 +2599,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"ci-remote: jobs {' '.join(job.key for job in jobs)}")
     report_fidelity(jobs, sys.stdout, settled)
 
+    # Reclaim before measuring: on a host whose disk is full of dead runs, the
+    # floor check would otherwise refuse the run that would have freed them.
     check_remote_service_manager(host)
+    prune_remote(host, root)
     check_free_space(host, root, args.force)
 
     active = active_run_for(host, root, workspace)
@@ -2590,7 +2615,6 @@ def cmd_run(args: argparse.Namespace) -> int:
             "know it is dead."
         )
 
-    prune_remote(host, root)
     claim_workspace(host, run_dir, workspace)
 
     # Everything from here holds the workspace claim. If setup fails the claim

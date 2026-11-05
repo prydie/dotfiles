@@ -345,12 +345,14 @@ in. A new worktree's first sync is seeded from a sibling workspace of the same
 repo with `--copy-dest`, so the box copies the shared history locally instead
 of pulling it over the network again.
 
-**It cleans up after itself.** Each run prunes run directories beyond
+**It cleans up after itself.** Before touching the disk floor, each run
+prunes run directories beyond
 the host's `keep_runs` — finished ones, and ones whose dispatcher died
 without a `finished` marker once nothing on the host still answers for it
 (a live unit or pid is never pruned, whatever its age) — and workspaces
-untouched for `workspace_ttl_days`. An in-flight run and an unstamped
-workspace are never touched, and every removal prints its reason.
+untouched for `workspace_ttl_days`. So a box that filled with dead runs is
+reclaimed by the next run rather than refused by it. An in-flight run and an
+unstamped workspace are never touched, and every removal prints its reason.
 `ci-remote gc` applies the same policy on demand and reports usage;
 `ci-remote gc --dry-run` names what it would prune and why. Set either to `0`
 to disable.
@@ -375,7 +377,8 @@ prefix for behaving on a shared box, and any cache variables. Pointing
 `GOCACHE`/`GOMODCACHE` at a persistent per-host cache is what makes repeat runs
 fast. Because the override is untracked it does not sync between machines.
 
-Runs refuse to start when the target host is low on disk, before the rsync.
+Runs refuse to start when the target host is still low on disk after
+retention has run, before the rsync.
 
 The remote account must have a systemd user manager with lingering enabled.
 `ci-remote` checks this requirement before it claims or syncs a workspace. It
