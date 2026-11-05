@@ -1566,6 +1566,28 @@ class PruneTest(unittest.TestCase):
             "pruned run r1 (no dispatch evidence, idle past stale age)", output
         )
 
+    def test_prunes_a_run_whose_tree_holds_read_only_directories(self) -> None:
+        # Toolchains write read-only directories into a run's tree; rm -rf
+        # alone cannot remove them, so the prune makes the files writable
+        # first.
+        orphan = self.make_orphan_run("r1", age_hours=30)
+        locked = orphan / "Job" / "tree" / "bin" / "tool"
+        locked.mkdir(parents=True)
+        (locked / "f").write_text("x")
+        os.utime(locked / "f", (0, 0))
+        locked.chmod(0o555)
+        locked.parent.chmod(0o555)
+        try:
+            fresh = self.make_run("r2", finished=True, age_days=0)
+            output = self.prune(keep=1)
+            self.assertFalse(orphan.exists())
+            self.assertTrue(fresh.exists())
+            self.assertIn("pruned run r1", output)
+        finally:
+            if locked.parent.exists():
+                locked.parent.chmod(0o755)
+                locked.chmod(0o755)
+
     def test_an_evidenceless_run_competes_in_keep_runs(self) -> None:
         # Recency is an orphan's grace period too: like a crashed run it
         # counts against keep_runs before it counts against the disk, and

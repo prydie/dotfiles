@@ -2009,8 +2009,10 @@ def render_prune(
                 '"${d%/}" "$reason"\n'
             )
         else:
+            # Go and envtest leave read-only directories in a run's tree, which rm -rf
+            # alone cannot remove; make the run's own files writable first.
             drop = (
-                '    rm -rf -- "$d" && '
+                '    chmod -R u+w -- "$d" 2>/dev/null; rm -rf -- "$d" && '
                 'printf "ci-remote: pruned run %s (%s)\\n" "${d%/}" "$reason"\n'
             )
         stale_branch = ""
@@ -2044,7 +2046,7 @@ def render_prune(
             )
         else:
             drop = (
-                '    rm -rf -- "$w" && printf "ci-remote: pruned workspace %s '
+                '    chmod -R u+w -- "$w" 2>/dev/null; rm -rf -- "$w" && printf "ci-remote: pruned workspace %s '
                 f"(unused > {workspace_ttl_days} days)\\n\" \"${{w%/}}\"\n"
             )
         parts.append(
