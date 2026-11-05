@@ -11,6 +11,7 @@ cd <repo>              # any checkout or worktree; uncommitted work is included
 ci-remote hosts        # configured boxes -- the tool is the source of truth
 ci-remote jobs         # what would run, and which `uses:` steps are skipped
 ci-remote run          # every job in parallel; exits non-zero on failure
+ci-remote run --changed              # only the jobs the branch's changes need
 ci-remote run --job <Job> --host <host>   # one job, streamed
 ci-remote run --detach                    # returns a run id in seconds
 ci-remote wait <run-id> --fail-fast       # background it; wakes on 1st failure
@@ -19,6 +20,18 @@ ci-remote logs <run-id> --job <Job> --tail 0
 ```
 
 Notes:
+- `--changed` reads the repository's own path filters (a dorny/paths-filter
+  filters file: the changes job's `with: filters:` path, else
+  `.github/ci-filters.yaml`; `--filters` to name another) and runs only the
+  jobs whose `if: needs.<changes>.outputs.<filter>
+  == 'true'` gate fires, so a local run and GitHub Actions agree on which
+  jobs run. The base is the merge base with `--base` (default `origin/main`);
+  uncommitted and untracked files count, because the tree is rsynced as-is.
+  It prints each job's fate and why before starting. A job whose `if:` is
+  anything else runs, because a job skipped here reads as a green GitHub
+  would not give. Inline `with: filters:` blocks are refused (move them to a
+  file), as are brace expansion, extglobs, POSIX classes and a `**` inside a
+  segment.
 - The working tree is rsynced as-is, so there is no need to commit before
   testing. Gitignored paths stay local and are not deleted on the box.
 - Every `uses:` step is skipped (checkout, toolchain setup, cache restore). The

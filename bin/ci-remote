@@ -12,6 +12,10 @@ and every skip is reported before a run starts, so the gap between "green here"
 and "green on GitHub" stays visible instead of implied. Likewise `${{ }}` is
 evaluated only for property lookups this runner can answer; any other
 expression fails its step rather than expanding to a silent empty string.
+
+`run --changed` narrows a run to the jobs a branch's changes need by
+evaluating the repository's own dorny/paths-filter filters against the merge
+base, so a local run and GitHub Actions agree on which jobs run.
 """
 
 from __future__ import annotations
@@ -208,6 +212,12 @@ class Job:
     notes: list[str]
     workflow_name: str = ""
     env_templates: dict[str, Template] = field(default_factory=dict)
+    # The job-level `if:`, stringified; --changed parses path gates from it.
+    if_condition: str | None = None
+    # The `uses:` refs of its steps, e.g. "actions/checkout@v5".
+    used_actions: list[str] = field(default_factory=list)
+    # The `with:` inputs of the step that runs paths-filter, if it has any.
+    paths_filter_inputs: dict[str, str] = field(default_factory=dict)
 
 
 def _as_dict(value) -> dict[str, str]:
@@ -382,10 +392,13 @@ def parse_workflow(path: Path) -> list[Job]:
                 )
         if spec.get("uses"):
             notes.append("job calls a reusable workflow (`uses:`) and is skipped")
-        if "if" in spec:
-            notes.append(
-                "job carries an `if:` condition that is not evaluated here"
-            )
+
+        if_condition = spec.get("if")
+        if isinstance(if_condition, bool):
+            # GitHub stringifies a YAML boolean `if:` before evaluating it.
+            if_condition = "true" if if_condition else "false"
+        elif if_condition is not None:
+            if_condition = str(if_condition)
 
         needs = spec.get("needs") or []
         if isinstance(needs, str):
@@ -403,6 +416,8 @@ def parse_workflow(path: Path) -> list[Job]:
         steps: list[Step] = []
         skipped: list[str] = []
         action_ids: set[str] = set()
+        actions: list[str] = []
+        paths_filter_inputs: dict[str, str] = {}
         for raw_step in spec.get("steps") or []:
             if not isinstance(raw_step, dict):
                 continue
@@ -410,6 +425,10 @@ def parse_workflow(path: Path) -> list[Job]:
             if "run" not in raw_step:
                 uses = str(raw_step.get("uses") or "<no run, no uses>")
                 skipped.append(f"{label or uses} ({uses})")
+                if raw_step.get("uses"):
+                    actions.append(str(raw_step["uses"]))
+                    if str(raw_step["uses"]).split("@", 1)[0] == PATHS_FILTER_ACTION:
+                        paths_filter_inputs = _as_dict(raw_step.get("with"))
                 if raw_step.get("id"):
                     action_ids.add(str(raw_step["id"]))
                 continue
@@ -500,6 +519,9 @@ def parse_workflow(path: Path) -> list[Job]:
                 notes=notes,
                 workflow_name=str(document.get("name") or path.name),
                 env_templates=job_env_templates,
+                if_condition=if_condition,
+                used_actions=actions,
+                paths_filter_inputs=paths_filter_inputs,
             )
         )
 
@@ -529,6 +551,501 @@ def order_jobs(jobs: list[Job]) -> list[list[Job]]:
             del remaining[job.key]
 
     return waves
+
+
+# ---------------------------------------------------------------------------
+# path filters (--changed)
+# ---------------------------------------------------------------------------
+#
+# `ci-remote run --changed` narrows a run to the jobs a branch's changes need,
+# so that what runs here and what runs on GitHub are decided by the same
+# filters. The filters file is dorny/paths-filter's format and a job opts in
+# with `if: needs.<changes-job>.outputs.<filter> == 'true'`; both are read
+# from the repository rather than restated here.
+
+# The action whose step marks a workflow's change-detection job; only that
+# job's outputs are treated as path gates.
+PATHS_FILTER_ACTION = "dorny/paths-filter"
+
+# The exact gate term --changed understands, as dorny/paths-filter
+# workflows write them: `needs.<changes-job>.outputs.<filter> == 'true'`,
+# OR-joined to run on any of several filters. Any other `if:` runs the job:
+# this runner cannot evaluate the expression, and running is the safe
+# direction (a job skipped here reads as a green GitHub would not give).
+GATE = re.compile(
+    r"^needs\.([A-Za-z_][A-Za-z0-9_-]*)\.outputs\.([A-Za-z_][A-Za-z0-9_-]*)"
+    r"\s*==\s*'true'$"
+)
+
+
+@dataclass(frozen=True)
+class FilterRule:
+    """One glob from a filters file, with picomatch's leading-`!` negation.
+
+    A negated rule matches the files its glob does NOT: picomatch inverts the
+    matcher, and under the action's default 'some' quantifier a filter fires
+    when any rule matches, so on GitHub `!` never excludes what another rule
+    matched. Replicating that exactly is what keeps this runner's selection
+    in agreement with the workflow's.
+    """
+
+    pattern: str
+    regex: re.Pattern
+    negated: bool
+
+    def matches(self, path: str) -> bool:
+        return bool(self.regex.fullmatch(path)) != self.negated
+
+
+def compile_rule(pattern: str) -> FilterRule:
+    """Compile one filters-file glob the way paths-filter compiles it.
+
+    picomatch syntax this runner does not translate -- brace expansion,
+    extglobs and POSIX character classes -- is refused rather than matched
+    literally: silently matching it differently would select the wrong jobs.
+    """
+    for opener in ("!(", "@(", "+(", "*(", "?("):
+        if opener in pattern:
+            raise Error(
+                f"glob {pattern!r} uses an extglob, which --changed does not "
+                "support"
+            )
+    if "{" in pattern or "}" in pattern:
+        raise Error(
+            f"glob {pattern!r} uses brace expansion, which --changed does "
+            "not support"
+        )
+    # picomatch reads `[[:alpha:]]` and its kin as POSIX classes; treating the
+    # inner `[` as a literal member would match different paths, so refuse.
+    stripped = pattern.lstrip("!")
+    if _has_posix_class(stripped):
+        raise Error(
+            f"glob {pattern!r} uses a POSIX character class ([[:alpha:]]), "
+            "which --changed does not support"
+        )
+    # A `**` inside a segment (not a whole one) is refused rather than
+    # guessed: picomatch's reading of it depends on the rest of the pattern
+    # (`**.go` matches at any depth, `**.g?o` does not), and guessing wrong
+    # would skip jobs GitHub runs.
+    for segment in stripped.split("/"):
+        if "**" in segment and segment != "**":
+            raise Error(
+                f"glob {pattern!r} puts ** inside a segment, where its "
+                "meaning depends on the rest of the pattern; write it with "
+                "** as its own segment"
+            )
+    # picomatch: an odd run of leading `!` inverts the pattern, and a leading
+    # `./` is ignored.
+    negated = (len(pattern) - len(stripped)) % 2 == 1
+    if stripped.startswith("./"):
+        stripped = stripped[2:]
+    try:
+        regex = re.compile(_glob_body(stripped))
+    except re.error as exc:
+        raise Error(f"glob {pattern!r} is not valid: {exc}") from exc
+    return FilterRule(pattern, regex, negated)
+
+
+def _has_posix_class(pattern: str) -> bool:
+    """Whether a glob has a `[:name:]` inside a character class.
+
+    picomatch expands a POSIX class where a class (an outer `[`) contains
+    `[:`, so any `[:` inside a class is refused -- including a name picomatch
+    does not know, which it would read as a literal member and this runner
+    would read differently.
+    """
+    i = 0
+    while i < len(pattern):
+        if pattern[i] == "\\":
+            i += 2
+            continue
+        if pattern[i] == "[":
+            end = _class_end(pattern, i)
+            if end is not None:
+                if "[:" in pattern[i + 1 : end]:
+                    return True
+                i = end + 1
+                continue
+        i += 1
+    return False
+
+
+def _glob_body(pattern: str) -> str:
+    """A regex body for one glob: `**` as a whole segment crosses segments."""
+    segments = pattern.split("/")
+    # picomatch collapses consecutive `/**/` into one.
+    collapsed = [
+        segment
+        for index, segment in enumerate(segments)
+        if segment != "**" or index == 0 or segments[index - 1] != "**"
+    ]
+    parts: list[str] = []
+    separator = False  # a "/" is owed before the next segment
+    for index, segment in enumerate(collapsed):
+        last = index == len(collapsed) - 1
+        if segment == "**":
+            if last:
+                # `x/**` also matches `x` itself, so the separator it owes
+                # becomes optional; `**` alone matches everything.
+                parts.append("(?:/.*)?" if separator else ".*")
+            else:
+                # `**/` matches any number of whole segments, zero included.
+                parts.append("/" if separator else "")
+                parts.append("(?:[^/]+/)*")
+            separator = False
+            continue
+        if separator:
+            parts.append("/")
+        parts.append(_segment_body(segment))
+        separator = True
+    return "".join(parts)
+
+
+def _segment_body(segment: str) -> str:
+    """A regex body for one path segment: `*`, `?`, `[...]` and literals."""
+    out: list[str] = []
+    i = 0
+    length = len(segment)
+    while i < length:
+        char = segment[i]
+        if char == "*":
+            out.append("[^/]*")
+            i += 1
+        elif char == "?":
+            out.append("[^/]")
+            i += 1
+        elif char == "[":
+            end = _class_end(segment, i)
+            if end is None:
+                out.append(re.escape("["))
+                i += 1
+            else:
+                out.append(_class_body(segment[i + 1 : end]))
+                i = end + 1
+        elif char == "\\" and i + 1 < length:
+            out.append(re.escape(segment[i + 1]))
+            i += 2
+        else:
+            out.append(re.escape(char))
+            i += 1
+    return "".join(out)
+
+
+def _class_end(segment: str, start: int) -> int | None:
+    """Index of the `]` closing the class at `start`, or None if unterminated.
+
+    A `]` directly after `[` or `[^` is a member, not the terminator, and an
+    unterminated `[` is a literal character -- both POSIX rules picomatch
+    follows.
+    """
+    i = start + 1
+    if i < len(segment) and segment[i] == "^":
+        i += 1
+    if i < len(segment) and segment[i] == "]":
+        i += 1
+    while i < len(segment) and segment[i] != "]":
+        i += 1
+    return i if i < len(segment) else None
+
+
+def _class_body(body: str) -> str:
+    """A regex character class from a glob one; `^` first negates."""
+    negated = body.startswith("^")
+    content = body[1:] if negated else body
+    parts: list[str] = []
+    i = 0
+    while i < len(content):
+        char = content[i]
+        if char == "\\" and i + 1 < len(content):
+            parts.append(re.escape(content[i + 1]))
+            i += 2
+            continue
+        parts.append("\\" + char if char in "[]^\\" else char)
+        i += 1
+    return "[" + ("^" if negated else "") + "".join(parts) + "]"
+
+
+def load_filters(path: Path) -> dict[str, list[FilterRule]]:
+    with path.open("r", encoding="utf-8") as handle:
+        document = yaml.safe_load(handle)
+    return parse_filters(document, str(path))
+
+
+def parse_filters(document, source: str) -> dict[str, list[FilterRule]]:
+    """Read a dorny/paths-filter filters document into compiled rules."""
+    if not isinstance(document, dict) or not document:
+        raise Error(f"{source}: filters must map names to globs or glob lists")
+    return {
+        str(name): [
+            compile_rule(pattern)
+            for pattern in _rule_patterns(value, source, str(name))
+        ]
+        for name, value in document.items()
+    }
+
+
+def _rule_patterns(value, source: str, name: str) -> list[str]:
+    if isinstance(value, str):
+        return [value]
+    if isinstance(value, list):
+        # Nested lists are how YAML anchors reuse rule sets; flatten as the
+        # action does.
+        return [
+            pattern
+            for item in value
+            for pattern in _rule_patterns(item, source, name)
+        ]
+    if isinstance(value, dict):
+        raise Error(
+            f"{source}: filter {name} uses change-type rules "
+            "(added|modified: ...), which --changed does not support"
+        )
+    raise Error(f"{source}: filter {name} must be a glob or a list of globs")
+
+
+def evaluate_filters(
+    filters: dict[str, list[FilterRule]], changed: list[str]
+) -> dict[str, list[str]]:
+    """The changed files each filter matches; a filter is true when non-empty.
+
+    That is paths-filter's default 'some' quantifier: a filter fires when any
+    rule matches any changed file.
+    """
+    return {
+        name: [path for path in changed if any(rule.matches(path) for rule in rules)]
+        for name, rules in filters.items()
+    }
+
+
+def parse_gate(condition: str | None) -> list[tuple[str, str]] | None:
+    """(job id, filter name) per OR-joined term, or None if not a path gate.
+
+    Gates are `needs.<changes-job>.outputs.<filter> == 'true'` terms joined
+    by `||`, the shape gated jobs use to run on any of several filters; a
+    condition in any other form is not a path gate and the job always runs.
+    """
+    if not condition:
+        return None
+    text = condition.strip()
+    wrapped = re.fullmatch(r"\$\{\{(.*)\}\}", text, re.DOTALL)
+    if wrapped:
+        text = wrapped.group(1).strip()
+    terms: list[tuple[str, str]] = []
+    for part in text.split("||"):
+        match = GATE.match(part.strip())
+        if not match:
+            return None
+        terms.append((match.group(1), match.group(2)))
+    return terms
+
+
+def changes_job_keys(jobs: list[Job]) -> set[str]:
+    """The jobs that run the paths-filter action, whose outputs are gates."""
+    keys = set()
+    for job in jobs:
+        if any(use.split("@", 1)[0] == PATHS_FILTER_ACTION for use in job.used_actions):
+            keys.add(job.key)
+    return keys
+
+
+@dataclass(frozen=True)
+class Decision:
+    """One job's fate under --changed, with a reason a reader can check."""
+
+    job: Job
+    run: bool
+    reason: str
+    # True when this run settled the job's `if:` (a resolved path gate, or
+    # `if: false`), so the "not evaluated here" note does not apply to it.
+    if_evaluated: bool = False
+
+
+def decide_changed_jobs(
+    jobs: list[Job],
+    changes_jobs: set[str],
+    filters: dict[str, list[FilterRule]],
+    matched: dict[str, list[str]],
+    filters_name: str,
+) -> list[Decision]:
+    """Decide every job: a gate runs when a filter it names fired, else why not."""
+    decisions: list[Decision] = []
+    for job in jobs:
+        settled = False
+        gate = parse_gate(job.if_condition)
+        if gate is None:
+            if (job.if_condition or "").strip() == "false":
+                run, reason, settled = False, "`if: false`", True
+            elif job.if_condition:
+                run, reason = True, "`if:` is not a path gate; always runs"
+            else:
+                run, reason = True, "no `if:`; always runs"
+        else:
+            # A term this runner can evaluate names this workflow's changes
+            # job and needs it. Any other term makes the whole condition
+            # unevaluable here, and running is the safe direction.
+            evaluable = [
+                name
+                for jid, name in gate
+                if jid in changes_jobs and jid in job.needs
+            ]
+            blocked = next(
+                (
+                    (jid, name)
+                    for jid, name in gate
+                    if jid not in changes_jobs or jid not in job.needs
+                ),
+                None,
+            )
+            if blocked is not None:
+                jid, name = blocked
+                if jid not in changes_jobs:
+                    because = "not this workflow's changes job"
+                else:
+                    because = f"the job does not need {jid}"
+                run, reason = (
+                    True,
+                    f"if: gates on needs.{jid}.outputs.{name}, {because}; "
+                    "always runs",
+                )
+            else:
+                missing = [(jid, name) for jid, name in gate if name not in filters]
+                if missing:
+                    jid, name = missing[0]
+                    raise Error(
+                        f"job {job.key} gates on filter {name!r} "
+                        f"(needs.{jid}.outputs.{name}), but {filters_name} "
+                        "defines: "
+                        + (", ".join(sorted(filters)) or "none")
+                    )
+                fired = [name for name in evaluable if matched[name]]
+                settled = True
+                if fired:
+                    run, reason = True, f"filters {', '.join(fired)} matched"
+                else:
+                    run, reason = (
+                        False,
+                        f"filters {', '.join(evaluable)} matched no changed file",
+                    )
+        if run and not job.steps:
+            run, reason = False, "no runnable steps"
+        decisions.append(Decision(job, run, reason, settled))
+    return decisions
+
+
+def changed_files(repo_root: Path, base_ref: str) -> tuple[str, list[str]]:
+    """The files the rsynced tree differs from `base_ref`, and the base used.
+
+    Uncommitted edits, staged files and untracked files all reach the box, so
+    all of them count; paths-filter itself only ever sees commits. Renames
+    count as both their paths (`--no-renames`), and a branch with no common
+    ancestor counts every file -- paths-filter's documented fallback.
+    """
+
+    def git(*args: str, check: bool = True) -> subprocess.CompletedProcess:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), *args], text=True, capture_output=True
+        )
+        if check and result.returncode != 0:
+            raise Error(
+                f"git {' '.join(args)} failed: {(result.stderr or '').strip()}"
+            )
+        return result
+
+    resolved = git(
+        "rev-parse", "--verify", "--quiet", f"{base_ref}^{{commit}}", check=False
+    )
+    if resolved.returncode != 0:
+        raise Error(
+            f"--base {base_ref} does not resolve to a commit here; it may not "
+            "have been fetched"
+        )
+    merge = git("merge-base", "HEAD", base_ref, check=False)
+    if merge.returncode == 0 and merge.stdout.strip():
+        base = merge.stdout.strip()
+        listed = git("diff", "--no-renames", "--name-only", "-z", base).stdout
+        description = f"merge base {base[:12]}"
+    else:
+        # No common ancestor: every file counts, as paths-filter documents.
+        listed = git("ls-files", "-z").stdout
+        description = f"no common ancestor with {base_ref}"
+    untracked = git("ls-files", "--others", "--exclude-standard", "-z").stdout
+    files = sorted({path for path in (listed + untracked).split("\0") if path})
+    return description, files
+
+
+def filters_path_for(repo_root: Path, jobs: list[Job], filters_arg: str | None) -> Path:
+    """The filters file --changed reads, resolved as the action resolves it.
+
+    An explicit --filters wins. Otherwise the changes job's own `with:
+    filters:` path is read, so a workflow that declares a filters file
+    elsewhere is not silently evaluated against the default one. A value with
+    no newline and no `:` is a path (as paths-filter reads it); an inline YAML
+    block is refused, because a run here reads the repository's file.
+    """
+    declared = {
+        inputs["filters"]
+        for job in jobs
+        if (inputs := job.paths_filter_inputs).get("filters")
+    }
+    if filters_arg is None and len(declared) > 1:
+        raise Error(
+            "--changed cannot choose between the filters files the changes "
+            "jobs declare (" + ", ".join(sorted(declared)) + "); pass --filters"
+        )
+    candidate = filters_arg or next(iter(declared), None) or ".github/ci-filters.yaml"
+    if "\n" in candidate or ":" in candidate:
+        raise Error(
+            "--changed reads a filters file from the repository, but the "
+            "changes job declares its filters inline (a `with: filters:` "
+            "block); move them to a file and pass its path"
+        )
+    path = Path(candidate)
+    if not path.is_absolute():
+        path = repo_root / path
+    if not path.exists():
+        raise Error(
+            f"--changed needs a filters file: {path} not found "
+            "(pass --filters)"
+        )
+    return path
+
+
+def select_changed_jobs(
+    repo_root: Path, jobs: list[Job], args
+) -> tuple[list[Job], frozenset[str]]:
+    """Pick the jobs the branch's changes need, and the jobs whose `if:` it settled.
+
+    The filters come from the repository's own filters file, so a local run
+    and GitHub Actions agree on what runs; each job's fate is printed before
+    anything starts.
+    """
+    filters_path = filters_path_for(repo_root, jobs, args.filters)
+    filters = load_filters(filters_path)
+    base_ref = args.base or "origin/main"
+    base, changed = changed_files(repo_root, base_ref)
+    matched = evaluate_filters(filters, changed)
+    changes_jobs = changes_job_keys(jobs)
+    decisions = decide_changed_jobs(
+        jobs, changes_jobs, filters, matched, str(filters_path)
+    )
+
+    print(f"ci-remote: changed files vs {base_ref} ({base}): {len(changed)}")
+    for name in filters:
+        files = matched.get(name, [])
+        if files:
+            shown = ", ".join(files[:3])
+            extra = f" (+{len(files) - 3} more)" if len(files) > 3 else ""
+            print(f"ci-remote: filter {name}: true ({shown}{extra})")
+        else:
+            print(f"ci-remote: filter {name}: false")
+    for decision in decisions:
+        verb = "run" if decision.run else "skip"
+        print(f"ci-remote: {verb} {decision.job.key}: {decision.reason}")
+    selected = [decision.job for decision in decisions if decision.run]
+    settled = frozenset(
+        decision.job.key for decision in decisions if decision.if_evaluated
+    )
+    return selected, settled
 
 
 # ---------------------------------------------------------------------------
@@ -1848,9 +2365,43 @@ def select_jobs(jobs: list[Job], wanted: list[str]) -> list[Job]:
     return chosen
 
 
-def report_fidelity(jobs: list[Job], stream) -> None:
+IF_NOT_EVALUATED = "job carries an `if:` condition that is not evaluated here"
+
+
+def unsupported_notes(job: Job, evaluated: frozenset[str]) -> list[str]:
+    """What this run cannot reproduce for one job.
+
+    `evaluated` names the jobs whose `if:` this run settled (under --changed);
+    saying such a gate was not evaluated would be false, so it is left out.
+    """
+    notes = []
+    if job.if_condition and job.key not in evaluated:
+        notes.append(IF_NOT_EVALUATED)
+    notes.extend(job.notes)
+    return notes
+
+
+def coverage_record(jobs: list[Job], evaluated: frozenset[str]) -> dict:
+    """What a run of these jobs could not execute, recorded for later verdicts.
+
+    A verdict read on its own -- or a `status --json` an agent branches on --
+    has only the manifest, so everything the launch report says must be here
+    too, or a green reads as total coverage.
+    """
+    return {
+        "skipped_uses": sum(len(job.skipped_uses) for job in jobs),
+        "unsupported": sorted(
+            {note for job in jobs for note in unsupported_notes(job, evaluated)}
+        ),
+    }
+
+
+def report_fidelity(
+    jobs: list[Job], stream, evaluated: frozenset[str] = frozenset()
+) -> None:
+    """Say what this run will not reproduce, before it starts."""
     for job in jobs:
-        for note in job.notes:
+        for note in unsupported_notes(job, evaluated):
             stream.write(f"  ! {job.key}: {note}\n")
         for skipped in job.skipped_uses:
             stream.write(f"  - {job.key}: skipping {skipped}\n")
@@ -1900,7 +2451,11 @@ def cmd_jobs(args: argparse.Namespace) -> int:
             if len(first) > 1:
                 summary += f" … (+{len(first) - 1} lines)"
             print(f"  {step.index:2d}. {step.name}{flag}: {summary}")
-    skipped = [job for job in jobs if job.skipped_uses or job.notes]
+    skipped = [
+        job
+        for job in jobs
+        if job.skipped_uses or job.notes or job.if_condition
+    ]
     if skipped:
         print("\nnot executed here:")
         report_fidelity(skipped, sys.stdout)
@@ -1923,11 +2478,19 @@ def cmd_hosts(args: argparse.Namespace) -> int:
 
 
 def cmd_run(args: argparse.Namespace) -> int:
+    if args.changed and args.job:
+        raise Error(
+            "--changed selects jobs from the repository's path filters and "
+            "cannot be combined with --job"
+        )
     host = resolve_host(args.host)
     repo_root = repo_root_of(Path.cwd())
     workflow = discover_workflow(repo_root, args.workflow)
     all_jobs = parse_workflow(workflow)
-    jobs = select_jobs(all_jobs, args.job)
+    if args.changed:
+        jobs, settled = select_changed_jobs(repo_root, all_jobs, args)
+    else:
+        jobs, settled = select_jobs(all_jobs, args.job), frozenset()
     if not jobs:
         raise Error("no runnable jobs selected")
 
@@ -1948,7 +2511,7 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"ci-remote: repo {repo_root} @ {head_description(repo_root)}")
     print(f"ci-remote: workflow {workflow.relative_to(repo_root)}")
     print(f"ci-remote: jobs {' '.join(job.key for job in jobs)}")
-    report_fidelity(jobs, sys.stdout)
+    report_fidelity(jobs, sys.stdout, settled)
 
     check_remote_service_manager(host)
     check_free_space(host, root, args.force)
@@ -2014,12 +2577,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "created": int(time.time()),
         # Recorded at launch so a verdict read later still knows what the run
         # could not execute.
-        "coverage": {
-            "skipped_uses": sum(len(job.skipped_uses) for job in jobs),
-            "unsupported": sorted(
-                {note for job in jobs for note in job.notes}
-            ),
-        },
+        "coverage": coverage_record(jobs, settled),
     }
     save_manifest(manifest)
 
@@ -2345,6 +2903,38 @@ def build_parser() -> argparse.ArgumentParser:
     run.add_argument("--workflow", help="workflow file (default: guessed)")
     run.add_argument(
         "--job", action="append", default=[], help="job to run (repeatable)"
+    )
+    run.add_argument(
+        "--changed",
+        action="store_true",
+        help="run only the jobs this branch's changes need: evaluate the "
+        "repository's path filters (dorny/paths-filter format, default "
+        ".github/ci-filters.yaml) against the merge base with --base "
+        "(default origin/main). Uncommitted and untracked files count, "
+        "because the tree is rsynced as-is. A job opts in with if: "
+        "needs.<changes>.outputs.<filter> == 'true' terms OR-joined; any "
+        "other if: runs the job. Globs match paths-filter's picomatch for "
+        "the common cases: * "
+        "stays inside a segment, ** as a whole segment matches any number of "
+        "segments (zero included), and a leading ! inverts its own rule (the "
+        "action's default 'some' quantifier, so negated rules do not exclude "
+        "files other rules match). Differences from picomatch: brace "
+        "expansion, extglobs and POSIX character classes ([[:alpha:]]) are "
+        "rejected rather than guessed, and a ** "
+        "inside a segment (e.g. **.go) is refused too, because picomatch's "
+        "reading of it depends on the rest of the pattern; **/*.go says the "
+        "same thing unambiguously",
+    )
+    run.add_argument(
+        "--filters",
+        help="path filters file for --changed (dorny/paths-filter format); "
+        "default: the changes job's `with: filters:` path, else "
+        ".github/ci-filters.yaml",
+    )
+    run.add_argument(
+        "--base",
+        default="origin/main",
+        help="ref whose merge base with HEAD defines 'changed' for --changed",
     )
     run.add_argument("--detach", action="store_true", help="return once started")
     run.add_argument("--parallel", type=int, help="override the host's job slots")

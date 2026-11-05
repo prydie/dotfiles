@@ -14,6 +14,15 @@ from importlib.machinery import SourceFileLoader
 from pathlib import Path
 from unittest import mock
 
+try:
+    import yaml  # noqa: F401  (proves the dependency bin/ci-remote needs is here)
+except ImportError:
+    # The evidence scripts run this file with python3 -S, which skips
+    # site initialization and so omits the directory Debian's PyYAML lives
+    # in; put it back rather than let the suite look already red.
+    sys.path.append("/usr/lib/python3/dist-packages")
+    import yaml  # noqa: F401
+
 SCRIPT = Path(__file__).parents[1] / "bin" / "ci-remote"
 
 
@@ -290,7 +299,9 @@ class ScriptRenderingTest(unittest.TestCase):
         )
 
     def driver(self, key: str) -> str:
-        return ci.render_job_driver(self.host, self.jobs[key], "/r/runs/1", "/r/ws")
+        return ci.render_job_driver(
+            self.host, self.jobs[key], "/r/runs/1", "/r/ws", {}
+        )
 
     def test_emits_prelude_and_environment(self) -> None:
         driver = self.driver("Static")
@@ -308,13 +319,13 @@ class ScriptRenderingTest(unittest.TestCase):
 
     def test_blocking_step_failure_stops_the_job(self) -> None:
         driver = self.driver("Static")
-        blocking = driver.split("step-01.sh")[1].split("step-02.sh")[0]
+        blocking = driver.split('printf "\\n===== step %s =====\\n"')[1]
         self.assertIn("overall=$rc", blocking)
         self.assertIn("finish", blocking)
 
     def test_advisory_step_failure_does_not_stop_the_job(self) -> None:
         driver = self.driver("Static")
-        advisory = driver.split("step-02.sh")[1]
+        advisory = driver.split('printf "\\n===== step %s =====\\n"')[2]
         self.assertIn("continue-on-error", advisory)
         self.assertNotIn("overall=$rc", advisory)
 
@@ -332,7 +343,9 @@ class ScriptRenderingTest(unittest.TestCase):
 
     def test_generated_scripts_are_valid_shell(self) -> None:
         for key in self.jobs:
-            driver = ci.render_job_driver(self.host, self.jobs[key], "/r/runs/1", "/r/ws")
+            driver = ci.render_job_driver(
+                self.host, self.jobs[key], "/r/runs/1", "/r/ws", {}
+            )
             result = subprocess.run(["bash", "-n"], input=driver, text=True, capture_output=True)
             self.assertEqual(result.returncode, 0, f"{key}: {result.stderr}")
         waves = ci.order_jobs(list(self.jobs.values()))
@@ -365,10 +378,10 @@ class DriverExecutionTest(unittest.TestCase):
         workflow = write_workflow(self.root, "\n".join(lines) + "\n", name="exec.yaml")
         job = ci.parse_workflow(workflow)[0]
         host = ci.Host(name="local", ssh="local")
-        driver = ci.render_job_driver(host, job, str(self.run_dir), str(self.workspace))
+        driver = ci.render_job_driver(host, job, str(self.run_dir), str(self.workspace), {})
         (self.run_dir / "J" / "run.sh").write_text(driver, encoding="utf-8")
         for step in job.steps:
-            (self.run_dir / "J" / f"step-{step.index:02d}.sh").write_text(
+            (self.run_dir / "J" / f"step-{step.index:02d}.tmpl").write_text(
                 step.run + "\n", encoding="utf-8"
             )
         result = subprocess.run(
@@ -888,9 +901,10 @@ class LaunchTest(unittest.TestCase):
             job,
             str(run_dir),
             str(workspace),
+            {},
         ).replace("JOB_TIMEOUT=60", "JOB_TIMEOUT=1")
         (job_dir / "run.sh").write_text(driver, encoding="utf-8")
-        (job_dir / "step-01.sh").write_text(step.run, encoding="utf-8")
+        (job_dir / "step-01.tmpl").write_text(step.run, encoding="utf-8")
 
         pid = None
         try:
@@ -1285,6 +1299,9 @@ class RemoteServiceManagerTest(unittest.TestCase):
             host=None,
             workflow=None,
             job=[],
+            changed=False,
+            filters=None,
+            base=None,
             force=False,
             take_workspace=False,
             verbose=False,
@@ -1481,7 +1498,7 @@ class AdmissionControlTest(unittest.TestCase):
 
     def driver(self, key: str, **host_kwargs) -> str:
         host = ci.Host(name="box", ssh="box", **host_kwargs)
-        return ci.render_job_driver(host, self.jobs[key], "/r/runs/1", "/r/ws")
+        return ci.render_job_driver(host, self.jobs[key], "/r/runs/1", "/r/ws", {})
 
     def test_locks_live_beside_runs_so_every_run_shares_them(self) -> None:
         # A per-run lock directory would defeat the point: the limit has to
@@ -1561,18 +1578,18 @@ class TimeoutTest(unittest.TestCase):
 
     def test_applies_the_job_budget_in_seconds(self) -> None:
         host = ci.Host(name="b", ssh="b")
-        driver = ci.render_job_driver(host, self.jobs["Quick"], "/r/runs/1", "/r/ws")
+        driver = ci.render_job_driver(host, self.jobs["Quick"], "/r/runs/1", "/r/ws", {})
         self.assertIn("JOB_TIMEOUT=420", driver)
         self.assertIn("timeout --kill-after=30s", driver)
 
     def test_falls_back_to_the_host_default(self) -> None:
         host = ci.Host(name="b", ssh="b", default_timeout_minutes=5)
-        driver = ci.render_job_driver(host, self.jobs["Unbounded"], "/r/runs/1", "/r/ws")
+        driver = ci.render_job_driver(host, self.jobs["Unbounded"], "/r/runs/1", "/r/ws", {})
         self.assertIn("JOB_TIMEOUT=300", driver)
 
     def test_a_step_gets_only_the_time_left_in_the_job(self) -> None:
         host = ci.Host(name="b", ssh="b")
-        driver = ci.render_job_driver(host, self.jobs["Quick"], "/r/runs/1", "/r/ws")
+        driver = ci.render_job_driver(host, self.jobs["Quick"], "/r/runs/1", "/r/ws", {})
         # Budget is computed per step from elapsed job time, not restarted.
         self.assertIn("JOB_TIMEOUT - ($(date +%s) - JOB_START)", driver)
 
@@ -1669,9 +1686,11 @@ class ScratchResolutionTest(unittest.TestCase):
         self.bin = Path(self.temporary.name) / "bin"
         self.bin.mkdir()
         # A stub ssh that runs the probe locally, so what is under test is the
-        # shell layering the real host would apply.
+        # shell layering the real host would apply. It clears TMPDIR first: a
+        # host that declares nothing must not inherit this process's TMPDIR,
+        # or the fallback case would measure the workstation's environment.
         script = self.bin / "ssh"
-        script.write_text("#!/bin/sh\nexec bash\n", encoding="utf-8")
+        script.write_text("#!/bin/sh\nexec env -u TMPDIR bash\n", encoding="utf-8")
         script.chmod(0o755)
         self.original_path = os.environ["PATH"]
         os.environ["PATH"] = f"{self.bin}{os.pathsep}{self.original_path}"
@@ -1929,6 +1948,670 @@ class DurationTest(unittest.TestCase):
         self.assertEqual(ci.duration(60), "1m00s")
         self.assertEqual(ci.duration(605), "10m05s")
         self.assertEqual(ci.duration(None), "-")
+
+
+GATED_WORKFLOW = textwrap.dedent(
+    """
+    name: Pull Request
+    on:
+      pull_request:
+    jobs:
+      changes:
+        runs-on: ubuntu-latest
+        outputs:
+          code: ${{ steps.filter.outputs.code }}
+          docs: ${{ steps.filter.outputs.docs }}
+        steps:
+        - uses: actions/checkout@v5
+        - uses: dorny/paths-filter@v4
+          id: filter
+          with:
+            filters: .github/ci-filters.yaml
+      Lint:
+        runs-on: ubuntu-latest
+        steps:
+        - run: make lint
+      Unit:
+        needs: changes
+        if: needs.changes.outputs.code == 'true'
+        runs-on: ubuntu-latest
+        steps:
+        - run: make test-unit
+      Integration:
+        needs: changes
+        if: needs.changes.outputs.code == 'true' || needs.changes.outputs.docs == 'true'
+        runs-on: ubuntu-latest
+        steps:
+        - run: make test-integration
+      Docs:
+        needs: changes
+        if: ${{ needs.changes.outputs.docs == 'true' }}
+        runs-on: ubuntu-latest
+        steps:
+        - run: make docs
+      Publish:
+        if: false
+        runs-on: ubuntu-latest
+        steps:
+        - run: make publish
+      Bench:
+        if: needs.lint.outputs.ready == 'true'
+        runs-on: ubuntu-latest
+        steps:
+        - run: make bench
+      Audit:
+        if: needs.changes.outputs.code == 'true'
+        runs-on: ubuntu-latest
+        steps:
+        - run: make audit
+    """
+).lstrip()
+
+
+class GlobTest(unittest.TestCase):
+    """The filter globs must match what paths-filter's picomatch matches."""
+
+    def assertMatch(self, pattern: str, path: str, want: bool) -> None:
+        rule = ci.compile_rule(pattern)
+        self.assertEqual(
+            rule.matches(path),
+            want,
+            f"{pattern!r} {'should match' if want else 'should not match'} {path!r}"
+            f" (regex {rule.regex.pattern})",
+        )
+
+    def test_star_stays_inside_a_segment(self) -> None:
+        self.assertMatch("*.go", "main.go", True)
+        self.assertMatch("*.go", "src/main.go", False)
+        self.assertMatch("src/*", "src/main.go", True)
+        self.assertMatch("src/*", "src/sub/main.go", False)
+
+    def test_double_star_as_a_whole_segment_spans_segments(self) -> None:
+        self.assertMatch("**", "anything/at/all", True)
+        self.assertMatch("**", ".github/workflows/ci.yaml", True)
+        self.assertMatch("**/*.go", "main.go", True)
+        self.assertMatch("**/*.go", "a/b/c.go", True)
+        # Zero segments included: src/** matches src itself, a/**/b matches a/b.
+        self.assertMatch("src/**", "src", True)
+        self.assertMatch("src/**", "src/deep/nested/file.go", True)
+        self.assertMatch("src/**", "srcx/file.go", False)
+        self.assertMatch("a/**/b", "a/b", True)
+        self.assertMatch("a/**/b", "a/x/y/b", True)
+        self.assertMatch("a/**/b", "a/xb", False)
+        # Consecutive /**/ collapse.
+        self.assertMatch("a/**/**/b", "a/b", True)
+
+    def test_double_star_inside_a_segment_is_refused(self) -> None:
+        # picomatch's reading of a `**` inside a segment depends on the rest
+        # of the pattern: `**.go` matches at any depth, `**.g?o` does not.
+        # Guessing either way could skip jobs GitHub runs, so it is refused.
+        for pattern in ("**.go", "src**", "a**b", "**/a**b"):
+            with self.assertRaises(ci.Error) as caught:
+                ci.compile_rule(pattern)
+            self.assertIn("** as its own segment", str(caught.exception))
+
+    def test_question_and_character_classes(self) -> None:
+        self.assertMatch("a?c", "abc", True)
+        self.assertMatch("a?c", "a/c", False)
+        self.assertMatch("[a-c]x", "bx", True)
+        self.assertMatch("[a-c]x", "dx", False)
+        self.assertMatch("[^ab]x", "cx", True)
+        self.assertMatch("[^ab]x", "ax", False)
+
+    def test_dotfiles_are_matched(self) -> None:
+        # picomatch runs with dot: true, so a dot never hides a file.
+        self.assertMatch(".github/**", ".github/workflows/ci.yaml", True)
+        self.assertMatch("**/*.yaml", ".github/ci-filters.yaml", True)
+
+    def test_a_leading_dot_slash_is_ignored(self) -> None:
+        self.assertMatch("./src/**", "src/main.go", True)
+
+    def test_negation_inverts_only_its_own_rule(self) -> None:
+        self.assertMatch("!**/*.md", "src/main.go", True)
+        self.assertMatch("!**/*.md", "README.md", False)
+        self.assertMatch("!!src/**", "src/main.go", True)
+
+    def test_braces_and_extglobs_are_refused(self) -> None:
+        for pattern in ("src/{go,md}", "src/**/*+(build|test)"):
+            with self.assertRaises(ci.Error) as caught:
+                ci.compile_rule(pattern)
+            self.assertIn("does not support", str(caught.exception))
+
+    def test_posix_classes_are_refused_not_mistranslated(self) -> None:
+        # picomatch reads `[[:digit:]]` as a class; treating the inner `[` as
+        # a literal member would match `d].txt` instead of `1.txt`, silently
+        # skipping a job GitHub runs. Refusing is the safe direction.
+        for pattern in ("[[:digit:]].txt", "src/[[:upper:]]*", "src/[[:alpha:]0-9]*"):
+            with self.assertRaises(ci.Error) as caught:
+                ci.compile_rule(pattern)
+            self.assertIn("POSIX character class", str(caught.exception))
+
+    def test_a_bracket_needing_no_posix_class_still_compiles(self) -> None:
+        # `[` with no `[:` inside is an ordinary class, and a bare `[:` with no
+        # outer class is not a class picomatch expands.
+        self.assertMatch("src/[a-c]x", "src/bx", True)
+        self.assertMatch("src/[:x", "src/[:x", True)
+
+    def test_an_invalid_range_is_a_clean_refusal(self) -> None:
+        # re.error would otherwise escape main() as a traceback.
+        with self.assertRaises(ci.Error) as caught:
+            ci.compile_rule("src/[z-a]x")
+        self.assertIn("is not valid", str(caught.exception))
+
+
+class FilterEvaluationTest(unittest.TestCase):
+    """A filter fires when any rule matches any changed file."""
+
+    def evaluate(self, rules, changed):
+        filters = ci.parse_filters({"code": rules}, "filters.yaml")
+        return ci.evaluate_filters(filters, changed)["code"]
+
+    def test_matches_across_rules(self) -> None:
+        self.assertEqual(
+            self.evaluate(["src/**", "go.mod"], ["src/main.go", "chart/x.yaml"]),
+            ["src/main.go"],
+        )
+
+    def test_a_negated_rule_does_not_veto_another_rules_match(self) -> None:
+        # paths-filter's default 'some' quantifier: a filter fires when any
+        # rule matches, so a negated rule cannot exclude what another matched.
+        self.assertEqual(
+            self.evaluate(["src/**", "!**/*_test.go"], ["src/main_test.go"]),
+            ["src/main_test.go"],
+        )
+
+    def test_nested_lists_are_flattened(self) -> None:
+        self.assertEqual(
+            self.evaluate([["a/**"], "b/**"], ["a/one", "b/two", "c/three"]),
+            ["a/one", "b/two"],
+        )
+
+    def test_change_type_rules_are_refused(self) -> None:
+        with self.assertRaises(ci.Error) as caught:
+            ci.parse_filters({"code": {"added": "src/**"}}, "filters.yaml")
+        self.assertIn("change-type", str(caught.exception))
+
+    def test_shapeless_filters_are_refused(self) -> None:
+        for document in (["code"], {"code": 3}, {}, None):
+            with self.assertRaises(ci.Error):
+                ci.parse_filters(document, "filters.yaml")
+
+
+class ChangedGateTest(unittest.TestCase):
+    """Which jobs a filters decision runs, and the reason for each."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.workflow = write_workflow(self.root, GATED_WORKFLOW)
+
+    def decide(self, matched: dict[str, list[str]]) -> dict[str, tuple[bool, str]]:
+        jobs = ci.parse_workflow(self.workflow)
+        decisions = ci.decide_changed_jobs(
+            jobs,
+            ci.changes_job_keys(jobs),
+            ci.parse_filters({"code": ["src/**"], "docs": ["**/*.md"]}, "filters.yaml"),
+            matched,
+            "filters.yaml",
+        )
+        return {d.job.key: (d.run, d.reason) for d in decisions}
+
+    def test_a_gate_runs_only_when_a_filter_it_names_fired(self) -> None:
+        outcome = self.decide({"code": ["src/main.go"], "docs": []})
+        self.assertEqual(outcome["Unit"], (True, "filters code matched"))
+        self.assertEqual(outcome["Integration"], (True, "filters code matched"))
+        self.assertFalse(outcome["Docs"][0])
+        self.assertIn("matched no changed file", outcome["Docs"][1])
+
+    def test_an_or_joined_gate_fires_on_any_of_its_filters(self) -> None:
+        outcome = self.decide({"code": [], "docs": ["README.md"]})
+        self.assertEqual(
+            outcome["Integration"], (True, "filters docs matched")
+        )
+        self.assertFalse(outcome["Unit"][0])
+
+    def test_a_job_with_no_gate_always_runs(self) -> None:
+        outcome = self.decide({"code": [], "docs": []})
+        self.assertEqual(outcome["Lint"], (True, "no `if:`; always runs"))
+
+    def test_a_non_path_if_runs_the_job(self) -> None:
+        outcome = self.decide({"code": [], "docs": []})
+        self.assertEqual(
+            outcome["Bench"],
+            (
+                True,
+                "if: gates on needs.lint.outputs.ready, not this workflow's "
+                "changes job; always runs",
+            ),
+        )
+
+    def test_a_gate_on_the_changes_job_the_job_does_not_need_runs(self) -> None:
+        outcome = self.decide({"code": ["src/main.go"], "docs": []})
+        self.assertEqual(
+            outcome["Audit"],
+            (
+                True,
+                "if: gates on needs.changes.outputs.code, the job does not "
+                "need changes; always runs",
+            ),
+        )
+
+    def test_if_false_never_runs(self) -> None:
+        outcome = self.decide({"code": ["src/main.go"], "docs": []})
+        self.assertEqual(outcome["Publish"], (False, "`if: false`"))
+
+    def test_the_changes_job_itself_is_never_run(self) -> None:
+        outcome = self.decide({"code": ["src/main.go"], "docs": []})
+        self.assertFalse(outcome["changes"][0])
+        self.assertIn("no runnable steps", outcome["changes"][1])
+
+    def test_a_gate_on_an_undeclared_filter_is_an_error(self) -> None:
+        jobs = ci.parse_workflow(self.workflow)
+        filters = ci.parse_filters({"code": ["src/**"]}, "filters.yaml")
+        with self.assertRaises(ci.Error) as caught:
+            ci.decide_changed_jobs(
+                jobs, ci.changes_job_keys(jobs), filters, {"code": []}, "filters.yaml"
+            )
+        self.assertIn("docs", str(caught.exception))
+        self.assertIn("filters.yaml defines", str(caught.exception))
+
+    def test_no_changes_job_means_no_gate_is_evaluated(self) -> None:
+        workflow = write_workflow(
+            self.root,
+            textwrap.dedent(
+                """
+                jobs:
+                  Unit:
+                    if: needs.changes.outputs.code == 'true'
+                    steps:
+                    - run: make test-unit
+                """
+            ).lstrip(),
+            name="ungated.yaml",
+        )
+        jobs = ci.parse_workflow(workflow)
+        self.assertEqual(ci.changes_job_keys(jobs), set())
+        decisions = ci.decide_changed_jobs(
+            jobs, set(), {"code": ["src/**"]}, {"code": []}, "filters.yaml"
+        )
+        self.assertEqual(decisions[0].run, True)
+
+
+class ChangedFilesTest(unittest.TestCase):
+    """What counts as changed: the merge base, the worktree, untracked files."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.git("init", "-q", "-b", "main")
+        self.write("base.txt", "base\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+
+    def git(self, *args: str) -> subprocess.CompletedProcess:
+        result = subprocess.run(
+            ["git", "-C", str(self.root), *args], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def write(self, relative: str, content: str) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def changed(self, base: str = "main") -> list[str]:
+        _, files = ci.changed_files(self.root, base)
+        return files
+
+    def test_base_is_the_merge_base_not_the_base_tip(self) -> None:
+        self.git("checkout", "-qb", "topic")
+        self.write("topic.txt", "topic\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "topic work")
+        self.git("checkout", "-q", "main")
+        self.write("main-only.txt", "main moves on\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "main moves on")
+        self.git("checkout", "-q", "topic")
+
+        self.assertEqual(self.changed(base="main"), ["topic.txt"])
+
+    def test_uncommitted_and_untracked_files_count(self) -> None:
+        # The tree is rsynced as-is, so an uncommitted edit, a staged file and
+        # an untracked file all reach the box and all count.
+        self.write("base.txt", "edited but not committed\n")
+        self.write("staged.txt", "staged\n")
+        self.git("add", "staged.txt")
+        self.write("untracked.txt", "untracked\n")
+
+        self.assertEqual(
+            self.changed(), ["base.txt", "staged.txt", "untracked.txt"]
+        )
+
+    def test_renames_count_both_paths(self) -> None:
+        self.git("mv", "base.txt", "moved.txt")
+        self.assertEqual(self.changed(), ["base.txt", "moved.txt"])
+
+    def test_an_unresolvable_base_is_an_error(self) -> None:
+        with self.assertRaises(ci.Error) as caught:
+            ci.changed_files(self.root, "origin/nonexistent")
+        self.assertIn("origin/nonexistent", str(caught.exception))
+
+    def test_no_common_ancestor_counts_every_file(self) -> None:
+        self.git("checkout", "-q", "--orphan", "unrelated")
+        self.git("rm", "-rq", "--cached", ".")
+        self.write("other.txt", "other\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "unrelated history")
+
+        base, files = ci.changed_files(self.root, "main")
+        self.assertIn("no common ancestor", base)
+        # With no common ancestor every file counts, tracked or not.
+        self.assertEqual(files, ["base.txt", "other.txt"])
+
+
+class SelectChangedJobsTest(unittest.TestCase):
+    """--changed end to end: the filters file, the report, the selection."""
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        self.git("init", "-q", "-b", "main")
+        filters = self.root / ".github" / "ci-filters.yaml"
+        filters.parent.mkdir(parents=True)
+        filters.write_text(
+            "code:\n  - 'src/**'\ndocs:\n  - '**/*.md'\n", encoding="utf-8"
+        )
+        write_workflow(self.root, GATED_WORKFLOW)
+        self.write("src/main.go", "x\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+        self.args = mock.Mock(changed=True, filters=None, base="main")
+
+    def git(self, *args: str) -> subprocess.CompletedProcess:
+        result = subprocess.run(
+            ["git", "-C", str(self.root), *args], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def write(self, relative: str, content: str) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def select(self) -> tuple[list[str], frozenset[str], str]:
+        import contextlib
+        import io
+
+        jobs = ci.parse_workflow(
+            self.root / ".github" / "workflows" / "pull-request.yaml"
+        )
+        buffer = io.StringIO()
+        with contextlib.redirect_stdout(buffer):
+            selected, settled = ci.select_changed_jobs(self.root, jobs, self.args)
+        return [job.key for job in selected], settled, buffer.getvalue()
+
+    def test_selects_jobs_and_reports_each_fate(self) -> None:
+        self.git("checkout", "-qb", "topic")
+        self.write("docs/guide.md", "guide\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "docs change")
+
+        selected, _, report = self.select()
+        self.assertEqual(selected, ["Lint", "Integration", "Docs", "Bench", "Audit"])
+        self.assertIn("filter docs: true (docs/guide.md)", report)
+        self.assertIn("filter code: false", report)
+        self.assertIn("run Lint: no `if:`; always runs", report)
+        self.assertIn("skip Unit: filters code matched no changed file", report)
+        self.assertIn("run Integration: filters docs matched", report)
+        self.assertIn("run Docs: filters docs matched", report)
+        self.assertIn("skip Publish: `if: false`", report)
+
+    def test_uncommitted_files_drive_the_selection(self) -> None:
+        self.write("src/new.go", "x\n")
+
+        selected, _, _ = self.select()
+        self.assertEqual(selected, ["Lint", "Unit", "Integration", "Bench", "Audit"])
+
+    def test_the_filters_file_can_be_overridden(self) -> None:
+        self.git("checkout", "-qb", "topic")
+        self.write("docs/guide.md", "guide\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "docs change")
+        # The default file would leave code false for a Markdown change; the
+        # override matches everything, so Unit runs only if it was read.
+        self.write(
+            "custom-filters.yaml", "code:\n  - '**'\ndocs:\n  - '**/*.md'\n"
+        )
+        self.args.filters = "custom-filters.yaml"
+
+        selected, _, _ = self.select()
+        self.assertIn("Unit", selected)
+        self.assertIn("Docs", selected)
+
+    def test_a_missing_filters_file_is_an_error(self) -> None:
+        (self.root / ".github" / "ci-filters.yaml").unlink()
+        with self.assertRaises(ci.Error) as caught:
+            self.select()
+        self.assertIn("ci-filters.yaml", str(caught.exception))
+
+    def test_the_changes_job_declared_filters_file_is_read(self) -> None:
+        # Declared elsewhere in the workflow: evaluating the default instead
+        # would under-select and skip a job GitHub runs.
+        self.write(
+            ".github/workflows/pull-request.yaml",
+            GATED_WORKFLOW.replace(
+                ".github/ci-filters.yaml", ".github/custom.yaml"
+            ),
+        )
+        self.write(".github/custom.yaml", "code:\n  - '**/*.md'\ndocs:\n  - '**'\n")
+        self.git("checkout", "-qb", "topic")
+        self.write("docs/guide.md", "guide\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "docs change")
+
+        selected, _, _ = self.select()
+        self.assertIn("Unit", selected)
+
+    def test_an_explicit_filters_flag_wins_over_the_declared_file(self) -> None:
+        self.write(
+            ".github/workflows/pull-request.yaml",
+            GATED_WORKFLOW.replace(
+                ".github/ci-filters.yaml", ".github/custom.yaml"
+            ),
+        )
+        self.write("mine.yaml", "code:\n  - '**/*.md'\ndocs:\n  - '**/*.md'\n")
+        self.args.filters = "mine.yaml"
+        self.git("checkout", "-qb", "topic")
+        self.write("docs/guide.md", "guide\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "docs change")
+        # Under custom.yaml a Markdown change leaves code false; under mine.yaml
+        # it fires. Unit runs only if the explicit flag was honoured.
+        self.write(".github/custom.yaml", "code:\n  - 'src/**'\ndocs:\n  - '**/*.md'\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "custom filters")
+
+        selected, _, _ = self.select()
+        self.assertIn("Unit", selected)
+
+    def test_inline_filters_are_refused(self) -> None:
+        self.write(
+            ".github/workflows/pull-request.yaml",
+            GATED_WORKFLOW.replace(
+                "filters: .github/ci-filters.yaml",
+                "filters: |\n            src:\n              - 'src/**'",
+            ),
+        )
+        with self.assertRaises(ci.Error) as caught:
+            self.select()
+        self.assertIn("inline", str(caught.exception))
+
+    def test_a_gate_this_run_settled_carries_no_not_evaluated_note(self) -> None:
+        # --changed evaluated the gate, so repeating "not evaluated here"
+        # would contradict the line above it.
+        self.write("src/new.go", "x\n")
+        selected, settled, _ = self.select()
+        self.assertIn("Unit", selected)
+        self.assertIn("Unit", settled)
+        self.assertNotIn("Bench", settled)
+
+        import io
+
+        buffer = io.StringIO()
+        ci.report_fidelity(
+            ci.parse_workflow(
+                self.root / ".github" / "workflows" / "pull-request.yaml"
+            ),
+            buffer,
+            settled,
+        )
+        report = buffer.getvalue()
+        self.assertNotIn("! Unit:", report)
+        self.assertIn("! Bench:", report)
+        self.assertIn("not evaluated here", report)
+
+    def test_changed_with_job_is_an_error(self) -> None:
+        args = mock.Mock(
+            host=None,
+            workflow=None,
+            job=["Unit"],
+            changed=True,
+            filters=None,
+            base=None,
+            force=False,
+            take_workspace=False,
+            verbose=False,
+            parallel=None,
+            detach=False,
+        )
+        with self.assertRaises(ci.Error) as caught:
+            ci.cmd_run(args)
+        self.assertIn("--changed", str(caught.exception))
+        self.assertIn("--job", str(caught.exception))
+
+
+class RecordedCoverageTest(unittest.TestCase):
+    """What a later `status` verdict knows, not just what launch printed."""
+
+    WORKFLOW = textwrap.dedent(
+        """
+        name: Pull Request
+        on:
+          pull_request:
+        jobs:
+          changes:
+            runs-on: ubuntu-latest
+            outputs:
+              code: ${{ steps.filter.outputs.code }}
+            steps:
+            - uses: actions/checkout@v5
+            - uses: dorny/paths-filter@v4
+              id: filter
+              with:
+                filters: .github/ci-filters.yaml
+          Unit:
+            needs: changes
+            if: needs.changes.outputs.code == 'true'
+            runs-on: ubuntu-latest
+            steps:
+            - run: make test-unit
+        """
+    ).lstrip()
+
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temporary.cleanup)
+        self.root = Path(self.temporary.name)
+        os.environ["XDG_STATE_HOME"] = self.temporary.name
+        self.addCleanup(os.environ.pop, "XDG_STATE_HOME", None)
+        self.git("init", "-q", "-b", "main")
+        filters = self.root / ".github" / "ci-filters.yaml"
+        filters.parent.mkdir(parents=True)
+        filters.write_text("code:\n  - 'src/**'\n", encoding="utf-8")
+        write_workflow(self.root, self.WORKFLOW)
+        self.write("src/main.go", "x\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "base")
+
+    def git(self, *args: str) -> subprocess.CompletedProcess:
+        result = subprocess.run(
+            ["git", "-C", str(self.root), *args], capture_output=True, text=True
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return result
+
+    def write(self, relative: str, content: str) -> None:
+        path = self.root / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+
+    def run_manifest(self, **overrides) -> dict:
+        """Drive cmd_run to the manifest write, mocking only the remote box."""
+        import contextlib
+        import io
+
+        args = mock.Mock(
+            host=None,
+            workflow=None,
+            job=[],
+            changed=False,
+            filters=None,
+            base="main",
+            force=False,
+            take_workspace=False,
+            verbose=False,
+            parallel=None,
+            detach=True,
+        )
+        for name, value in overrides.items():
+            setattr(args, name, value)
+        remote = {
+            "resolve_host": ci.Host("h", "h"),
+            "repo_root_of": self.root,
+            "remote_root": "/srv/ci",
+            "head_description": "abc",
+            "active_run_for": None,
+            "find_seed_workspace": None,
+        }
+        with contextlib.ExitStack() as stack:
+            for name, value in remote.items():
+                stack.enter_context(
+                    mock.patch.object(ci, name, return_value=value)
+                )
+            for name in (
+                "check_remote_service_manager",
+                "check_free_space",
+                "prune_remote",
+                "claim_workspace",
+                "sync_workspace",
+                "upload_tree",
+                "ssh_run",
+            ):
+                stack.enter_context(mock.patch.object(ci, name))
+            stack.enter_context(contextlib.redirect_stdout(io.StringIO()))
+            self.assertEqual(ci.cmd_run(args), 0)
+        return ci.load_manifest(None)
+
+    def test_a_gate_the_run_did_not_settle_is_recorded(self) -> None:
+        # Launch prints the caveat; a `status` read later has only the
+        # manifest, and must not read a green as full coverage.
+        manifest = self.run_manifest(job=["Unit"])
+        self.assertIn(ci.IF_NOT_EVALUATED, manifest["coverage"]["unsupported"])
+
+    def test_a_gate_this_run_settled_is_not_recorded(self) -> None:
+        self.git("checkout", "-qb", "topic")
+        self.write("src/more.go", "y\n")
+        self.git("add", "-A")
+        self.git("commit", "-qm", "code change")
+        manifest = self.run_manifest(changed=True)
+        self.assertEqual(manifest["jobs"], ["Unit"])
+        self.assertEqual(manifest["coverage"]["unsupported"], [])
 
 
 if __name__ == "__main__":
