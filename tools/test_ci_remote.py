@@ -251,6 +251,8 @@ class HostConfigTest(unittest.TestCase):
             ssh = big.example
             prelude = export PATH=/opt/go/bin:$PATH
             parallel = 9
+            keep_runs = 30
+            stale_run_hours = 7
             env = GOFLAGS=-count=1 CGO_ENABLED=0
             """
         )
@@ -258,6 +260,8 @@ class HostConfigTest(unittest.TestCase):
         self.assertEqual(default_host, "big")
         self.assertEqual(hosts["big"].ssh_target, "big.example")
         self.assertEqual(hosts["big"].parallel, 9)
+        self.assertEqual(hosts["big"].keep_runs, 30)
+        self.assertEqual(hosts["big"].stale_run_hours, 7)
         self.assertEqual(hosts["big"].env, {"GOFLAGS": "-count=1", "CGO_ENABLED": "0"})
 
     def test_local_override_wins(self) -> None:
@@ -1488,14 +1492,37 @@ class PruneTest(unittest.TestCase):
             os.utime(stamp, (when, when))
         return path
 
+    def age_run(self, path: Path, age_hours: float) -> None:
+        """Set a run's directory and every file in it to the given age.
+
+        The orphan probe weighs a run's newest FILE, not the directory's
+        mtime, so a test that means "an old run" must age the whole tree.
+        """
+        stamp = time.time() - age_hours * 3600
+        for entry in [path, *path.rglob("*")]:
+            os.utime(entry, (stamp, stamp))
+
+    def make_orphan_run(self, name: str, age_hours: float) -> Path:
+        """A run with no finished marker and no dispatch evidence at all.
+
+        It predates the markers, or its dispatcher never wrote them: the
+        shape the stale age must answer for, because nothing else can.
+        """
+        path = self.root / "runs" / name
+        path.mkdir()
+        (path / "Unit.log").write_text("x\n", encoding="utf-8")
+        self.age_run(path, age_hours)
+        return path
+
     def prune(
         self,
         keep: int = 2,
         ttl: int = 14,
+        stale: int = 24,
         path: Path | None = None,
         dry_run: bool = False,
     ) -> str:
-        script = ci.render_prune(str(self.root), keep, ttl, dry_run=dry_run)
+        script = ci.render_prune(str(self.root), keep, ttl, stale, dry_run=dry_run)
         env = os.environ
         if path is not None:
             env = {**os.environ, "PATH": f"{path}{os.pathsep}{os.environ['PATH']}"}
@@ -1517,12 +1544,40 @@ class PruneTest(unittest.TestCase):
         self.assertTrue(newest.exists())
         self.assertIn("pruned run r1", output)
 
-    def test_never_removes_an_unfinished_run(self) -> None:
-        running = self.make_run("r1", finished=False, age_days=30)
+    def test_keeps_an_unfinished_run_touched_within_the_stale_age(self) -> None:
+        # A run in flight keeps writing files, so its newest file is fresh;
+        # the stale age recognises it rather than the finished marker.
+        running = self.make_orphan_run("r1", age_hours=2)
         for index in range(2, 6):
             self.make_run(f"r{index}", finished=True, age_days=0)
         self.prune(keep=1)
         self.assertTrue(running.exists(), "an in-flight run must survive")
+
+    def test_prunes_an_evidenceless_run_idle_past_the_stale_age(self) -> None:
+        # Nothing on the host can be asked about a run with no dispatch
+        # evidence, so its age is the only witness: past the stale age it
+        # counts as gone.
+        orphan = self.make_orphan_run("r1", age_hours=30)
+        fresh = self.make_run("r2", finished=True, age_days=0)
+        output = self.prune(keep=1)
+        self.assertFalse(orphan.exists())
+        self.assertTrue(fresh.exists())
+        self.assertIn(
+            "pruned run r1 (no dispatch evidence, idle past stale age)", output
+        )
+
+    def test_an_evidenceless_run_competes_in_keep_runs(self) -> None:
+        # Recency is an orphan's grace period too: like a crashed run it
+        # counts against keep_runs before it counts against the disk, and
+        # however old it is, the window can be holding it.
+        stale = self.make_orphan_run("r1", age_hours=30)
+        older = self.make_run("r2", finished=True, age_days=3)
+        newest = self.make_run("r3", finished=True, age_days=0)
+        output = self.prune(keep=2)
+        self.assertTrue(stale.exists())
+        self.assertFalse(older.exists())
+        self.assertTrue(newest.exists())
+        self.assertNotIn("pruned run r1", output)
 
     def make_crashed_run(self, name: str, age_days: int) -> Path:
         """A run whose dispatcher died without writing the finished marker."""
@@ -1593,8 +1648,11 @@ class PruneTest(unittest.TestCase):
         self.assertTrue(fresh.exists())
 
     def test_keeps_a_crashed_run_when_liveness_is_unprovable(self) -> None:
-        # A unit that will not answer proves nothing, and the run is held.
+        # A unit that will not answer proves nothing, and the run is held --
+        # whatever its age, and however idle its files: any dispatch
+        # evidence keeps the probe's proof rules.
         crashed = self.make_crashed_run("r1", age_days=30)
+        self.age_run(crashed, age_hours=30)
         self.make_run("r2", finished=True, age_days=0)
         self.prune(keep=1, path=self.systemctl_state(None))
         self.assertTrue(crashed.exists())
@@ -1660,17 +1718,32 @@ class PruneTest(unittest.TestCase):
             process.kill()
             process.wait(timeout=5)
 
+    def test_keeps_a_live_run_whatever_its_age(self) -> None:
+        # Any dispatch evidence keeps today's proof rules: a live dispatch
+        # is never weighed against the stale age, even when every file in
+        # the run is older than it.
+        live = self.make_crashed_run("r1", age_days=0)
+        self.age_run(live, age_hours=30)
+        self.make_run("r2", finished=True, age_days=0)
+        self.prune(keep=1, path=self.systemctl_state("active"))
+        self.assertTrue(live.exists())
+
     def test_dry_run_names_each_candidate_and_deletes_nothing(self) -> None:
         crashed = self.make_crashed_run("r1", age_days=30)
+        orphan = self.make_orphan_run("r1b", age_hours=30)
         finished = self.make_run("r2", finished=True, age_days=20)
         fresh = self.make_run("r3", finished=True, age_days=0)
         stale = self.make_workspace("repo-aaaa", stamp_age_days=30)
         output = self.prune(
             keep=1, ttl=14, path=self.systemctl_state("inactive"), dry_run=True
         )
-        for kept in (crashed, finished, fresh, stale):
+        for kept in (crashed, orphan, finished, fresh, stale):
             self.assertTrue(kept.exists())
         self.assertIn("would prune run r1 (dispatch gone", output)
+        self.assertIn(
+            "would prune run r1b (no dispatch evidence, idle past stale age)",
+            output,
+        )
         self.assertIn("would prune run r2 (finished)", output)
         self.assertIn("would prune workspace repo-aaaa", output)
         self.assertNotIn("would prune run r3", output)
@@ -1691,14 +1764,26 @@ class PruneTest(unittest.TestCase):
 
     def test_zero_disables_each_policy(self) -> None:
         run = self.make_run("r1", finished=True, age_days=99)
+        orphan = self.make_orphan_run("r2", age_hours=99)
         workspace = self.make_workspace("repo-aaaa", stamp_age_days=99)
-        script = ci.render_prune(str(self.root), 0, 0)
+        script = ci.render_prune(str(self.root), 0, 0, 0)
         subprocess.run(["bash", "-s"], input=script, text=True, capture_output=True)
         self.assertTrue(run.exists())
+        self.assertTrue(orphan.exists())
         self.assertTrue(workspace.exists())
 
+    def test_zero_stale_hours_keeps_evidenceless_runs(self) -> None:
+        # Disabling the stale age restores holding a run nothing can be
+        # asked about: its age answers nothing on its own.
+        orphan = self.make_orphan_run("r1", age_hours=99)
+        fresh = self.make_run("r2", finished=True, age_days=0)
+        output = self.prune(keep=1, stale=0)
+        self.assertTrue(orphan.exists())
+        self.assertTrue(fresh.exists())
+        self.assertNotIn("pruned run r1", output)
+
     def test_survives_a_missing_root(self) -> None:
-        script = ci.render_prune(str(self.root / "absent"), 2, 14)
+        script = ci.render_prune(str(self.root / "absent"), 2, 14, 24)
         result = subprocess.run(
             ["bash", "-s"], input=script, text=True, capture_output=True
         )

@@ -91,6 +91,10 @@ class Host:
     env: dict[str, str] = field(default_factory=dict)
     min_free_gb: float = 10.0
     keep_runs: int = 20
+    # A run with no dispatch evidence at all -- it predates the markers, or
+    # its dispatcher never wrote them -- is held for this many hours before
+    # it counts as gone. Must stay longer than any run's timeout budget.
+    stale_run_hours: int = 24
     workspace_ttl_days: int = 14
     min_free_tmp_gb: float = 5.0
     isolate_jobs: bool = True
@@ -145,6 +149,7 @@ def load_hosts() -> tuple[dict[str, Host], str | None]:
             env=env,
             min_free_gb=values.getfloat("min_free_gb", 10.0),
             keep_runs=values.getint("keep_runs", 20),
+            stale_run_hours=values.getint("stale_run_hours", 24),
             workspace_ttl_days=values.getint("workspace_ttl_days", 14),
             min_free_tmp_gb=values.getfloat("min_free_tmp_gb", 5.0),
             isolate_jobs=values.getboolean("isolate_jobs", True),
@@ -1915,7 +1920,11 @@ WORKSPACE_STAMP = ".ci-remote-lastused"
 
 
 def render_prune(
-    root: str, keep_runs: int, workspace_ttl_days: int, dry_run: bool = False
+    root: str,
+    keep_runs: int,
+    workspace_ttl_days: int,
+    stale_run_hours: int,
+    dry_run: bool = False,
 ) -> str:
     """Retention for the tool's own directory, scoped strictly under `root`.
 
@@ -1930,9 +1939,12 @@ def render_prune(
     a run whose dispatcher died with the box (a reboot, a killed user
     manager) stops holding its directory and its workspace claim forever.
     A dispatch that is live, or whose liveness cannot be proven, is never
-    pruned, whatever the run's age. A workspace is kept alive by its stamp,
-    which every sync refreshes, so one in active use cannot age out from
-    under a run.
+    pruned, whatever the run's age. A run with no dispatch evidence at all
+    is the one exception, because nothing on the host can be asked about
+    it: it predates the markers, or its dispatcher never wrote them, and
+    once its newest file is older than the stale age it counts as gone too.
+    A workspace is kept alive by its stamp, which every sync refreshes, so
+    one in active use cannot age out from under a run.
     """
     parts = ["set -u", f"root={shlex.quote(root)}"]
 
@@ -1940,9 +1952,10 @@ def render_prune(
         # Nothing that could still be running the dispatch may answer for
         # it: registration is not in flight, the transient unit is outside a
         # running state, and the pid dispatch.sh recorded no longer runs it.
-        # A query the host will not answer, or a run with no dispatch
-        # evidence at all, reads as live, because holding a dead run costs
-        # disk while reaping a live one costs the tree it is building in.
+        # A query the host will not answer reads as live, because holding a
+        # dead run costs disk while reaping a live one costs the tree it is
+        # building in. A run with no dispatch evidence at all never reaches
+        # this probe's verdict -- one branch down, its age answers instead.
         parts.append(
             "ci_remote_dispatch_gone() {\n"
             '  [ -e "$1/launching" ] && return 1\n'
@@ -1972,6 +1985,24 @@ def render_prune(
             '  [ "$seen" -eq 1 ]\n'
             "}\n"
         )
+        if stale_run_hours > 0:
+            # A run nothing on the host can be asked about is answered by
+            # age instead: it predates the dispatch markers, or its
+            # dispatcher never wrote them. Its newest file -- not the
+            # directory's mtime, which a half-finished prune also touches --
+            # is the witness, and stale_run_hours must exceed any run's
+            # timeout budget, because a run inside its budget is still
+            # writing files while one that hit it was killed and marked
+            # finished.
+            parts.append(
+                "ci_remote_orphan_stale() {\n"
+                '  if [ -e "$1/dispatch.unit" ] || [ -e "$1/dispatch.pid" ]; then\n'
+                "    return 1\n"
+                "  fi\n"
+                '  [ -z "$(find "$1" -type f -mmin '
+                f'-{stale_run_hours * 60} -print -quit 2>/dev/null)" ]\n'
+                "}\n"
+            )
         if dry_run:
             drop = (
                 '    printf "ci-remote: would prune run %s (%s)\\n" '
@@ -1982,6 +2013,12 @@ def render_prune(
                 '    rm -rf -- "$d" && '
                 'printf "ci-remote: pruned run %s (%s)\\n" "${d%/}" "$reason"\n'
             )
+        stale_branch = ""
+        if stale_run_hours > 0:
+            stale_branch = (
+                '    elif ci_remote_orphan_stale "$d"; then\n'
+                "      reason='no dispatch evidence, idle past stale age'\n"
+            )
         parts.append(
             f'if cd "$root/runs" 2>/dev/null; then\n'
             f"  ls -1dt */ 2>/dev/null | tail -n +{keep_runs + 1} | "
@@ -1990,6 +2027,7 @@ def render_prune(
             "      reason=finished\n"
             '    elif ci_remote_dispatch_gone "$d"; then\n'
             "      reason='dispatch gone, no finished marker'\n"
+            f"{stale_branch}"
             "    else\n"
             "      continue\n"
             "    fi\n"
@@ -2031,7 +2069,9 @@ def prune_remote(host: Host, root: str) -> None:
         return
     result = ssh_run(
         host,
-        render_prune(root, host.keep_runs, host.workspace_ttl_days),
+        render_prune(
+            root, host.keep_runs, host.workspace_ttl_days, host.stale_run_hours
+        ),
         check=False,
     )
     sys.stdout.write(result.stdout or "")
@@ -2960,8 +3000,9 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     keep = args.keep if args.keep is not None else host.keep_runs
     ttl = args.ttl if args.ttl is not None else host.workspace_ttl_days
+    stale = args.stale if args.stale is not None else host.stale_run_hours
     result = ssh_run(
-        host, render_prune(root, keep, ttl, dry_run=args.dry_run), check=False
+        host, render_prune(root, keep, ttl, stale, dry_run=args.dry_run), check=False
     )
     output = (result.stdout or "").strip()
     print(output if output else "ci-remote: nothing to prune")
@@ -3114,6 +3155,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="drop workspaces unused for this many days "
         "(default: host's workspace_ttl_days; 0 disables)",
+    )
+    gc.add_argument(
+        "--stale",
+        type=int,
+        help="hours a run with no dispatch evidence is held before it "
+        "counts as gone (default: host's stale_run_hours; 0 disables)",
     )
     gc.add_argument(
         "--dry-run",

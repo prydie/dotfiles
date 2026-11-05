@@ -347,15 +347,21 @@ of pulling it over the network again.
 
 **It cleans up after itself.** Before touching the disk floor, each run
 prunes run directories beyond
-the host's `keep_runs` — finished ones, and ones whose dispatcher died
-without a `finished` marker once nothing on the host still answers for it
-(a live unit or pid is never pruned, whatever its age) — and workspaces
-untouched for `workspace_ttl_days`. So a box that filled with dead runs is
-reclaimed by the next run rather than refused by it. An in-flight run and an
-unstamped workspace are never touched, and every removal prints its reason.
-`ci-remote gc` applies the same policy on demand and reports usage;
-`ci-remote gc --dry-run` names what it would prune and why. Set either to `0`
-to disable.
+the host's `keep_runs` — finished ones; ones whose dispatcher died without
+a `finished` marker once nothing on the host still answers for it (a live
+unit or pid is never pruned, whatever its age); and ones with no dispatch
+evidence at all — they predate the markers, or their dispatcher never
+wrote them, so nothing on the host can be asked about them — once their
+newest file is older than `stale_run_hours` (default 24). That setting
+must stay longer than any run's timeout budget: a run inside its budget
+is still writing files, and one that hit it was killed and given its
+`finished` marker, so an evidence-less run quiet past that age cannot
+still be running. Workspaces untouched for `workspace_ttl_days` go too.
+A box that filled with dead runs is reclaimed by the next run rather
+than refused by it. An in-flight run and an unstamped workspace are never
+touched, and every removal prints its reason. `ci-remote gc` applies the
+same policy on demand and reports usage; `ci-remote gc --dry-run` names
+what it would prune and why. Set any of them to `0` to disable.
 
 Jobs run under GitHub's shell semantics (`bash --noprofile --norc -eo pipefail`)
 with workflow and job `env`, `working-directory` and `continue-on-error`
