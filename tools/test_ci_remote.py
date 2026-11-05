@@ -1588,6 +1588,27 @@ class PruneTest(unittest.TestCase):
                 locked.parent.chmod(0o755)
                 locked.chmod(0o755)
 
+    def test_keeps_an_evidenceless_run_when_age_is_unprovable(self) -> None:
+        # The age probe asks the host how old a run's newest file is. A
+        # find that fails -- an unreadable subdirectory, a filesystem that
+        # will not answer -- returns no output, and an empty answer read as
+        # "idle" would delete a run that might be building. Doubt reads as
+        # live, as it does for a dispatch that cannot be proven gone.
+        orphan = self.make_orphan_run("r1", age_hours=30)
+        unreadable = orphan / "sub"
+        unreadable.mkdir()
+        (unreadable / "Unit.log").write_text("x\n", encoding="utf-8")
+        self.age_run(orphan, age_hours=30)
+        unreadable.chmod(0o000)
+        self.addCleanup(unreadable.chmod, 0o755)
+        fresh = self.make_run("r2", finished=True, age_days=0)
+        # A dry run judges the probe alone: a real prune would fail on the
+        # unreadable directory either way and hide which verdict it reached.
+        output = self.prune(keep=1, dry_run=True)
+        self.assertTrue(orphan.exists(), "an unanswerable age must read as live")
+        self.assertTrue(fresh.exists())
+        self.assertNotIn("would prune run r1", output)
+
     def test_an_evidenceless_run_competes_in_keep_runs(self) -> None:
         # Recency is an orphan's grace period too: like a crashed run it
         # counts against keep_runs before it counts against the disk, and

@@ -1993,14 +1993,19 @@ def render_prune(
             # is the witness, and stale_run_hours must exceed any run's
             # timeout budget, because a run inside its budget is still
             # writing files while one that hit it was killed and marked
-            # finished.
+            # finished. A probe the host cannot answer reads as live here
+            # too, for the same reason: an empty answer from a failed find
+            # is not an idle run, and deleting one costs its tree.
             parts.append(
                 "ci_remote_orphan_stale() {\n"
                 '  if [ -e "$1/dispatch.unit" ] || [ -e "$1/dispatch.pid" ]; then\n'
                 "    return 1\n"
                 "  fi\n"
-                '  [ -z "$(find "$1" -type f -mmin '
-                f'-{stale_run_hours * 60} -print -quit 2>/dev/null)" ]\n'
+                '  if ! newest=$(find "$1" -type f -mmin '
+                f'-{stale_run_hours * 60} -print -quit 2>/dev/null); then\n'
+                "    return 1\n"
+                "  fi\n"
+                '  [ -z "$newest" ]\n'
                 "}\n"
             )
         if dry_run:
