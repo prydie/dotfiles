@@ -1896,32 +1896,97 @@ def render_dispatch(run_dir: str, waves: list[list[Job]], parallel: int) -> str:
 WORKSPACE_STAMP = ".ci-remote-lastused"
 
 
-def render_prune(root: str, keep_runs: int, workspace_ttl_days: int) -> str:
+def render_prune(
+    root: str, keep_runs: int, workspace_ttl_days: int, dry_run: bool = False
+) -> str:
     """Retention for the tool's own directory, scoped strictly under `root`.
 
     Runs are cheap (logs and scripts) but unbounded; workspaces are a synced
     checkout each and there is one per checkout path, so on a box with many
     worktrees they are what actually fills a disk. Neither is ever pruned
-    silently -- every removal prints.
+    silently -- every removal, or with dry_run every candidate, prints its
+    reason.
 
-    An in-flight run has no `finished` marker and is never touched. A workspace
-    is kept alive by its stamp, which every sync refreshes, so one in active
-    use cannot age out from under a run.
+    A run is prunable past the newest keep_runs once it finished, or once it
+    never wrote the marker but its dispatch is provably gone -- which is how
+    a run whose dispatcher died with the box (a reboot, a killed user
+    manager) stops holding its directory and its workspace claim forever.
+    A dispatch that is live, or whose liveness cannot be proven, is never
+    pruned, whatever the run's age. A workspace is kept alive by its stamp,
+    which every sync refreshes, so one in active use cannot age out from
+    under a run.
     """
     parts = ["set -u", f"root={shlex.quote(root)}"]
 
     if keep_runs > 0:
+        # Nothing that could still be running the dispatch may answer for
+        # it: registration is not in flight, the transient unit is outside a
+        # running state, and the pid dispatch.sh recorded no longer runs it.
+        # A query the host will not answer, or a run with no dispatch
+        # evidence at all, reads as live, because holding a dead run costs
+        # disk while reaping a live one costs the tree it is building in.
+        parts.append(
+            "ci_remote_dispatch_gone() {\n"
+            '  [ -e "$1/launching" ] && return 1\n'
+            "  seen=0\n"
+            '  if [ -e "$1/dispatch.unit" ]; then\n'
+            "    seen=1\n"
+            '    unit=$(cat "$1/dispatch.unit" 2>/dev/null)\n'
+            "    state=$(systemctl --user show \"$unit\" "
+            '--property=ActiveState --value 2>/dev/null) || return 1\n'
+            '    [ -n "$state" ] || return 1\n'
+            '    case "$state" in\n'
+            "      active|activating|deactivating) return 1 ;;\n"
+            "    esac\n"
+            "  fi\n"
+            '  if [ -e "$1/dispatch.pid" ]; then\n'
+            "    seen=1\n"
+            '    pid=$(cat "$1/dispatch.pid" 2>/dev/null)\n'
+            '    if [ -n "$pid" ] && grep -qa dispatch.sh "/proc/$pid/cmdline"'
+            " 2>/dev/null; then\n"
+            "      return 1\n"
+            "    fi\n"
+            "  fi\n"
+            '  [ "$seen" -eq 1 ]\n'
+            "}\n"
+        )
+        if dry_run:
+            drop = (
+                '    printf "ci-remote: would prune run %s (%s)\\n" '
+                '"${d%/}" "$reason"\n'
+            )
+        else:
+            drop = (
+                '    rm -rf -- "$d" && '
+                'printf "ci-remote: pruned run %s (%s)\\n" "${d%/}" "$reason"\n'
+            )
         parts.append(
             f'if cd "$root/runs" 2>/dev/null; then\n'
             f"  ls -1dt */ 2>/dev/null | tail -n +{keep_runs + 1} | "
             'while read -r d; do\n'
-            '    [ -e "$d/finished" ] || continue\n'
-            '    rm -rf -- "$d" && printf "ci-remote: pruned run %s\\n" "${d%/}"\n'
+            '    if [ -e "$d/finished" ]; then\n'
+            "      reason=finished\n"
+            '    elif ci_remote_dispatch_gone "$d"; then\n'
+            "      reason='dispatch gone, no finished marker'\n"
+            "    else\n"
+            "      continue\n"
+            "    fi\n"
+            f"{drop}"
             "  done\n"
             "fi"
         )
 
     if workspace_ttl_days > 0:
+        if dry_run:
+            drop = (
+                "    printf \"ci-remote: would prune workspace %s "
+                f"(unused > {workspace_ttl_days} days)\\n\" \"${{w%/}}\"\n"
+            )
+        else:
+            drop = (
+                '    rm -rf -- "$w" && printf "ci-remote: pruned workspace %s '
+                f"(unused > {workspace_ttl_days} days)\\n\" \"${{w%/}}\"\n"
+            )
         parts.append(
             f'if cd "$root/workspaces" 2>/dev/null; then\n'
             "  for w in */; do\n"
@@ -1930,8 +1995,7 @@ def render_prune(root: str, keep_runs: int, workspace_ttl_days: int) -> str:
             '    [ -e "$stamp" ] || continue\n'
             f'    [ -n "$(find "$stamp" -maxdepth 0 -mtime +{workspace_ttl_days} '
             '-print 2>/dev/null)" ] || continue\n'
-            '    rm -rf -- "$w" && printf "ci-remote: pruned workspace %s '
-            '(unused > ' + str(workspace_ttl_days) + ' days)\\n" "${w%/}"\n'
+            f"{drop}"
             "  done\n"
             "fi"
         )
@@ -2872,7 +2936,9 @@ def cmd_gc(args: argparse.Namespace) -> int:
 
     keep = args.keep if args.keep is not None else host.keep_runs
     ttl = args.ttl if args.ttl is not None else host.workspace_ttl_days
-    result = ssh_run(host, render_prune(root, keep, ttl), check=False)
+    result = ssh_run(
+        host, render_prune(root, keep, ttl, dry_run=args.dry_run), check=False
+    )
     output = (result.stdout or "").strip()
     print(output if output else "ci-remote: nothing to prune")
 
@@ -3024,6 +3090,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         help="drop workspaces unused for this many days "
         "(default: host's workspace_ttl_days; 0 disables)",
+    )
+    gc.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="name each run and workspace retention would prune, and why, "
+        "without deleting anything",
     )
     gc.set_defaults(func=cmd_gc)
 

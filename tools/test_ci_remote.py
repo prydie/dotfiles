@@ -1428,10 +1428,19 @@ class PruneTest(unittest.TestCase):
             os.utime(stamp, (when, when))
         return path
 
-    def prune(self, keep: int = 2, ttl: int = 14) -> str:
-        script = ci.render_prune(str(self.root), keep, ttl)
+    def prune(
+        self,
+        keep: int = 2,
+        ttl: int = 14,
+        path: Path | None = None,
+        dry_run: bool = False,
+    ) -> str:
+        script = ci.render_prune(str(self.root), keep, ttl, dry_run=dry_run)
+        env = os.environ
+        if path is not None:
+            env = {**os.environ, "PATH": f"{path}{os.pathsep}{os.environ['PATH']}"}
         result = subprocess.run(
-            ["bash", "-s"], input=script, text=True, capture_output=True
+            ["bash", "-s"], input=script, text=True, capture_output=True, env=env
         )
         self.assertEqual(result.returncode, 0, result.stderr)
         return result.stdout
@@ -1454,6 +1463,135 @@ class PruneTest(unittest.TestCase):
             self.make_run(f"r{index}", finished=True, age_days=0)
         self.prune(keep=1)
         self.assertTrue(running.exists(), "an in-flight run must survive")
+
+    def make_crashed_run(self, name: str, age_days: int) -> Path:
+        """A run whose dispatcher died without writing the finished marker."""
+        path = self.root / "runs" / name
+        path.mkdir()
+        (path / "Unit.log").write_text("x\n", encoding="utf-8")
+        (path / "started").write_text("1234\n", encoding="utf-8")
+        (path / "dispatch.unit").write_text(
+            ci.dispatch_unit(str(path)) + "\n", encoding="utf-8"
+        )
+        # A pid no host will ever hand out: the dispatcher it recorded is
+        # gone, exactly like one that died with the box.
+        (path / "dispatch.pid").write_text("999999999\n", encoding="utf-8")
+        if age_days:
+            stamp = time.time() - age_days * 86400
+            os.utime(path, (stamp, stamp))
+        return path
+
+    def systemctl_state(self, state: str | None) -> Path:
+        """A fake systemctl answering the probe's unit-state queries.
+
+        Retention asks the host's systemd whether a crashed run's transient
+        unit still runs, and that answer has to be fakeable or these tests
+        would depend on whichever user manager the developer happens to
+        have. `None` is a query the host cannot answer at all.
+        """
+        bin_dir = self.root / "bin"
+        bin_dir.mkdir(exist_ok=True)
+        reply = "exit 1" if state is None else f"printf '%s\\n' '{state}'"
+        stub = bin_dir / "systemctl"
+        stub.write_text(
+            "#!/bin/sh\n"
+            'case "$*" in\n'
+            f"  *--property=ActiveState*) {reply} ;;\n"
+            "esac\n"
+            "exit 0\n",
+            encoding="utf-8",
+        )
+        stub.chmod(0o755)
+        return bin_dir
+
+    def test_prunes_a_crashed_run_whose_dispatch_is_gone(self) -> None:
+        crashed = self.make_crashed_run("r1", age_days=30)
+        fresh = self.make_run("r2", finished=True, age_days=0)
+        output = self.prune(keep=1, path=self.systemctl_state("inactive"))
+        self.assertFalse(crashed.exists())
+        self.assertTrue(fresh.exists())
+        self.assertIn("pruned run r1 (dispatch gone", output)
+
+    def test_keeps_a_crashed_run_inside_the_retention_window(self) -> None:
+        # Recency is a crashed run's grace period: it counts against
+        # keep_runs before it counts against the disk. The probe would say
+        # gone, so only the window can be holding it.
+        crashed = self.make_crashed_run("r1", age_days=1)
+        fresh = self.make_run("r2", finished=True, age_days=2)
+        output = self.prune(keep=2, path=self.systemctl_state("inactive"))
+        self.assertTrue(crashed.exists())
+        self.assertTrue(fresh.exists())
+        self.assertNotIn("pruned run r1", output)
+
+    def test_keeps_a_crashed_run_whose_dispatch_is_live(self) -> None:
+        # A live dispatch is never pruned, whatever its age: the disk floor
+        # is cheaper than the tree it is building in.
+        live = self.make_crashed_run("r1", age_days=30)
+        fresh = self.make_run("r2", finished=True, age_days=0)
+        self.prune(keep=1, path=self.systemctl_state("active"))
+        self.assertTrue(live.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_keeps_a_crashed_run_when_liveness_is_unprovable(self) -> None:
+        # A unit that will not answer proves nothing, and the run is held.
+        crashed = self.make_crashed_run("r1", age_days=30)
+        self.make_run("r2", finished=True, age_days=0)
+        self.prune(keep=1, path=self.systemctl_state(None))
+        self.assertTrue(crashed.exists())
+
+    def test_prunes_a_crashed_run_that_recorded_only_a_pid(self) -> None:
+        # Runs from before transient units recorded just a pid; a dead one
+        # is as gone as a dead unit.
+        crashed = self.root / "runs" / "r1"
+        crashed.mkdir()
+        (crashed / "Unit.log").write_text("x\n", encoding="utf-8")
+        (crashed / "dispatch.pid").write_text("999999999\n", encoding="utf-8")
+        stamp = time.time() - 30 * 86400
+        os.utime(crashed, (stamp, stamp))
+        fresh = self.make_run("r2", finished=True, age_days=0)
+        self.prune(keep=1)
+        self.assertFalse(crashed.exists())
+        self.assertTrue(fresh.exists())
+
+    def test_keeps_a_crashed_run_whose_recorded_pid_still_runs(self) -> None:
+        # The pre-unit liveness record still binds: a pid still running
+        # dispatch.sh holds its run.
+        live = self.root / "runs" / "r1"
+        live.mkdir()
+        (live / "Unit.log").write_text("x\n", encoding="utf-8")
+        dispatcher = live / "dispatch.sh"
+        dispatcher.write_text("sleep 30\n", encoding="utf-8")
+        process = subprocess.Popen(
+            ["bash", str(dispatcher)],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        try:
+            (live / "dispatch.pid").write_text(f"{process.pid}\n", encoding="utf-8")
+            stamp = time.time() - 30 * 86400
+            os.utime(live, (stamp, stamp))
+            fresh = self.make_run("r2", finished=True, age_days=0)
+            self.prune(keep=1)
+            self.assertTrue(live.exists())
+            self.assertTrue(fresh.exists())
+        finally:
+            process.kill()
+            process.wait(timeout=5)
+
+    def test_dry_run_names_each_candidate_and_deletes_nothing(self) -> None:
+        crashed = self.make_crashed_run("r1", age_days=30)
+        finished = self.make_run("r2", finished=True, age_days=20)
+        fresh = self.make_run("r3", finished=True, age_days=0)
+        stale = self.make_workspace("repo-aaaa", stamp_age_days=30)
+        output = self.prune(
+            keep=1, ttl=14, path=self.systemctl_state("inactive"), dry_run=True
+        )
+        for kept in (crashed, finished, fresh, stale):
+            self.assertTrue(kept.exists())
+        self.assertIn("would prune run r1 (dispatch gone", output)
+        self.assertIn("would prune run r2 (finished)", output)
+        self.assertIn("would prune workspace repo-aaaa", output)
+        self.assertNotIn("would prune run r3", output)
 
     def test_drops_workspaces_unused_past_the_ttl(self) -> None:
         stale = self.make_workspace("repo-aaaa", stamp_age_days=30)

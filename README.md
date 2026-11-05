@@ -345,11 +345,15 @@ in. A new worktree's first sync is seeded from a sibling workspace of the same
 repo with `--copy-dest`, so the box copies the shared history locally instead
 of pulling it over the network again.
 
-**It cleans up after itself.** Each run prunes finished run directories beyond
-the host's `keep_runs`, and workspaces untouched for `workspace_ttl_days`; an
-in-flight run and an unstamped workspace are never touched, and every removal
-prints. `ci-remote gc` applies the same policy on demand and reports usage.
-Set either to `0` to disable.
+**It cleans up after itself.** Each run prunes run directories beyond
+the host's `keep_runs` — finished ones, and ones whose dispatcher died
+without a `finished` marker once nothing on the host still answers for it
+(a live unit or pid is never pruned, whatever its age) — and workspaces
+untouched for `workspace_ttl_days`. An in-flight run and an unstamped
+workspace are never touched, and every removal prints its reason.
+`ci-remote gc` applies the same policy on demand and reports usage;
+`ci-remote gc --dry-run` names what it would prune and why. Set either to `0`
+to disable.
 
 Jobs run under GitHub's shell semantics (`bash --noprofile --norc -eo pipefail`)
 with workflow and job `env`, `working-directory` and `continue-on-error`
