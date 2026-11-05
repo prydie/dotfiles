@@ -356,7 +356,11 @@ newest file is older than `stale_run_hours` (default 24). That setting
 must stay longer than any run's timeout budget: a run inside its budget
 is still writing files, and one that hit it was killed and given its
 `finished` marker, so an evidence-less run quiet past that age cannot
-still be running. Workspaces untouched for `workspace_ttl_days` go too.
+still be running. GitHub caps one job at 1440 minutes, so the default sits
+on that ceiling rather than clear of it: raise it if a workflow here gives
+a job anywhere near the cap. The stale age and the crashed-run proof both
+compete inside `keep_runs`, so `keep_runs 0` holds every run directory and
+disables them. Workspaces untouched for `workspace_ttl_days` go too.
 A box that filled with dead runs is reclaimed by the next run rather
 than refused by it. An in-flight run and an unstamped workspace are never
 touched, and every removal prints its reason. `ci-remote gc` applies the

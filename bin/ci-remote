@@ -1939,10 +1939,12 @@ def render_prune(
     a run whose dispatcher died with the box (a reboot, a killed user
     manager) stops holding its directory and its workspace claim forever.
     A dispatch that is live, or whose liveness cannot be proven, is never
-    pruned, whatever the run's age. A run with no dispatch evidence at all
+    pruned. A run with no dispatch evidence at all
     is the one exception, because nothing on the host can be asked about
     it: it predates the markers, or its dispatcher never wrote them, and
     once its newest file is older than the stale age it counts as gone too.
+    Both regard keep_runs as the window they compete in, so keep_runs 0
+    holds every run directory and the stale age has nothing to answer for.
     A workspace is kept alive by its stamp, which every sync refreshes, so
     one in active use cannot age out from under a run.
     """
@@ -3155,7 +3157,10 @@ def build_parser() -> argparse.ArgumentParser:
     gc = sub.add_parser("gc", help="apply retention on a host and report usage")
     gc.add_argument("--host")
     gc.add_argument(
-        "--keep", type=int, help="run directories to keep (default: host's keep_runs)"
+        "--keep",
+        type=int,
+        help="run directories to keep (default: host's keep_runs; 0 disables "
+        "run pruning, stale reclamation included)",
     )
     gc.add_argument(
         "--ttl",
@@ -3167,7 +3172,8 @@ def build_parser() -> argparse.ArgumentParser:
         "--stale",
         type=int,
         help="hours a run with no dispatch evidence is held before it "
-        "counts as gone (default: host's stale_run_hours; 0 disables)",
+        "counts as gone (default: host's stale_run_hours; 0 disables). It "
+        "rides the keep window, so keep_runs 0 disables run pruning too",
     )
     gc.add_argument(
         "--dry-run",
