@@ -289,7 +289,7 @@ commands; validation-oriented `make` targets; Ginkgo; `golangci-lint`;
 single-package unit or envtest may run concurrently inside the bounded slice.
 Full envtest, multi-package, race, full-suite, lint, vulnerability, build, and
 generation commands use three bounded heavy-work slots; `--heavy` remains an
-explicit override. Each process stays at `GOMAXPROCS=2` and `-p=2`. Test scratch
+explicit override. Each process stays at `GOMAXPROCS=4` and `-p=4`. Test scratch
 space uses disk-backed `~/.cache/nks-agent-tests`, not the RAM-backed `/tmp`.
 Integration, chaos, and TLA+ tests fail locally with a prompt to run them on
 `cloud-dev`. Run envtest and integration work directly and concurrently there;

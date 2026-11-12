@@ -92,7 +92,40 @@ tags_include_remote() {
     return 1
 }
 
+# A `go` subcommand that only analyses or compiles never needs the remote
+# substrate. `go vet` type-checks a tagged build configuration in-process and
+# executes nothing, so deciding on the tag list alone routed it to cloud-dev and
+# made `make validate` unrunnable locally for every integration/chaos tier — the
+# repo repeats vet once per entry in TEST_TIER_BUILD_TAGS, so the refusal fired
+# on a pass that reads no cluster, opens no socket, and starts no container.
+# Only subcommands that EXECUTE code can require the substrate. `generate` is
+# deliberately absent: it runs its directives.
+go_subcommand_is_static() {
+    [ "${1##*/}" = go ] || return 1
+    shift
+    for argument do
+        case "$argument" in
+            -*)
+                continue
+                ;;
+        esac
+        case "$argument" in
+            vet | build | list | doc | fmt | env | version)
+                return 0
+                ;;
+            *)
+                return 1
+                ;;
+        esac
+    done
+    return 1
+}
+
 command_is_remote_only() {
+    if go_subcommand_is_static "$@"; then
+        return 1
+    fi
+
     program=${1##*/}
     if [ "$program" = go ] && [ -n "${GOFLAGS:-}" ] &&
         "$agent_test_go_flags" remote "$GOFLAGS"; then
@@ -440,12 +473,12 @@ fi
 
 if [ "$heavy" = true ]; then
     install_cleanup_traps
-    heavy_slots=${NKS_AGENT_HEAVY_SLOTS:-3}
+    heavy_slots=${NKS_AGENT_HEAVY_SLOTS:-6}
     case "$heavy_slots" in
-        1 | 2 | 3)
+        1 | 2 | 3 | 4 | 5 | 6 | 7 | 8)
             ;;
         *)
-            echo "agent-test-run: NKS_AGENT_HEAVY_SLOTS must be 1, 2, or 3" >&2
+            echo "agent-test-run: NKS_AGENT_HEAVY_SLOTS must be 1 to 8" >&2
             exit 2
             ;;
     esac

@@ -3,9 +3,13 @@
 import os
 import shutil
 import sys
+import tempfile
 import time
 from pathlib import Path
 
+
+
+AGENT_TEST_PROCS = 4
 
 def main() -> int:
     if len(sys.argv) != 4:
@@ -24,9 +28,12 @@ def main() -> int:
             continue
         environment[os.fsdecode(name)] = os.fsdecode(value)
 
-    environment["GOMAXPROCS"] = "2"
+    # Four per run: the desktop has 24 CPUs and the slice caps agent tests
+    # at 16, so several runs at four still fit, and each finishes far sooner
+    # than at two.
+    environment["GOMAXPROCS"] = str(AGENT_TEST_PROCS)
     environment["GOFLAGS"] = (
-        f"{environment.get('GOFLAGS', '').strip()} -p=2".strip()
+        f"{environment.get('GOFLAGS', '').strip()} -p={AGENT_TEST_PROCS}".strip()
     )
     scratch_root = (
         Path(environment.get("XDG_CACHE_HOME", Path.home() / ".cache"))
@@ -40,8 +47,9 @@ def main() -> int:
                 shutil.rmtree(stale)
         except FileNotFoundError:
             continue
-    scratch = scratch_root / f"run-{os.getpid()}"
-    scratch.mkdir(mode=0o700)
+    # mkdtemp picks an unused name: a run-<pid> directory a reused pid left
+    # behind (kept up to two days above) would otherwise fail this mkdir.
+    scratch = Path(tempfile.mkdtemp(prefix=f"run-{os.getpid()}-", dir=scratch_root))
     environment["TMPDIR"] = str(scratch)
     environment["GOTMPDIR"] = str(scratch)
     command_line = [

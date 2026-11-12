@@ -247,8 +247,8 @@ class AgentTestRunTest(unittest.TestCase):
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("argument=hello world", result.stdout)
-        self.assertIn("gomaxprocs=2", result.stdout)
-        self.assertIn("goflags=-p=2", result.stdout)
+        self.assertIn("gomaxprocs=4", result.stdout)
+        self.assertIn("goflags=-p=4", result.stdout)
         self.assertIn(f"tmpdir={self.root / 'cache' / 'nks-agent-tests'}", result.stdout)
         self.assertIn(
             f"gotmpdir={self.root / 'cache' / 'nks-agent-tests'}",
