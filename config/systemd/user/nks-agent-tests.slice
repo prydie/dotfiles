@@ -2,13 +2,14 @@
 Description=Resource-bounded NKS agent test workloads
 
 [Slice]
-# Up to three broad jobs run with GOMAXPROCS=2. This leaves six of the
-# workstation's sixteen CPUs for the desktop, local cluster, and agent server.
-CPUQuota=600%
+# The agents are the desktop's only tenant: runs go at GOMAXPROCS=4, and the
+# slice takes 22 of the 24 CPUs, leaving two for the desktop, the local kind
+# clusters and the agent server.
+CPUQuota=2200%
 CPUWeight=10
 IOWeight=10
 MemoryAccounting=yes
-MemoryHigh=20G
-MemoryMax=28G
+MemoryHigh=36G
+MemoryMax=44G
 MemorySwapMax=2G
-TasksMax=1024
+TasksMax=4096
