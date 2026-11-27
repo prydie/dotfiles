@@ -375,8 +375,12 @@ honoured, plus `CI=true`. Dependency order from `needs:` is preserved.
 cache restore — is skipped and listed before the run starts. The toolchain is
 therefore the box's rather than `ubuntu-latest`'s, so a green run here is not
 proof of a green run on GitHub for anything version-sensitive. A `strategy:
-matrix` cannot be expanded and `if:` conditions are not evaluated; both are
-reported as warnings.
+matrix` cannot be expanded, and is reported as a warning. A step `if:` is
+decided before the run when it uses only literals, `secrets.*`, `vars.*` and
+workflow or job `env.*` with `==`, `!=`, `!`, `&&`, `||` and parentheses; a
+local run has no secrets or variables, so both read as empty and a step gated
+on them is listed as skipped. Any other step `if:`, and a job `if:` outside
+`--changed`, is not evaluated: the step or job runs, with a warning.
 
 `config/ci-remote/hosts.conf` is a template only — this repo is public, so real
 hosts, mount points and cache paths go in the untracked

@@ -195,6 +195,148 @@ class WorkflowParsingTest(unittest.TestCase):
         self.assertIn("release.yaml", str(caught.exception))
 
 
+SECRET_GATED_WORKFLOW = textwrap.dedent(
+    """
+    env:
+      EXAMPLE_CONFIGURED: ${{ secrets.EXAMPLE_KEY != '' && vars.EXAMPLE_ID != '' }}
+    jobs:
+      Build:
+        steps:
+        - name: Mint token
+          id: token
+          if: env.EXAMPLE_CONFIGURED == 'true'
+          uses: example/token-action@v1
+        - name: Configure token
+          if: env.EXAMPLE_CONFIGURED == 'true'
+          run: echo "$TOKEN"
+          env:
+            TOKEN: ${{ steps.token.outputs.token }}
+        - name: Build
+          run: make build
+    """
+).lstrip()
+
+
+class ExpressionTest(unittest.TestCase):
+    def fold(self, body: str) -> str:
+        ref = ci.classify(body, {}, set(), 1)
+        self.assertEqual(ref.kind, "value")
+        return ref.a
+
+    def test_operators(self) -> None:
+        for body, want in [
+            ("'a' == 'a'", "true"),
+            ("'a' != 'a'", "false"),
+            ("!''", "true"),
+            ("!'x'", "false"),
+            ("true && false", "false"),
+            ("false || true", "true"),
+            ("!(true && false)", "true"),
+            ("(false || true) && false", "false"),
+            ("true || false && false", "true"),
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(self.fold(body), want)
+
+    def test_and_or_return_operand_values(self) -> None:
+        self.assertEqual(self.fold("'' || 'fallback'"), "fallback")
+        self.assertEqual(self.fold("'first' && 'second'"), "second")
+        self.assertEqual(self.fold("0 && 'never'"), "0")
+
+    def test_literals_and_coercion(self) -> None:
+        for body, want in [
+            ("'it''s'", "it's"),
+            ("42", "42"),
+            ("0x10 == 16", "true"),
+            ("1 == '1'", "true"),
+            ("true == 1", "true"),
+            ("null == ''", "true"),
+            ("'abc' == 0", "false"),
+            ("'ABC' == 'abc'", "true"),
+        ]:
+            with self.subTest(body=body):
+                self.assertEqual(self.fold(body), want)
+
+    def test_secrets_and_vars_read_empty(self) -> None:
+        ref = ci.classify("secrets.EXAMPLE_KEY", {}, set(), 1)
+        self.assertEqual((ref.kind, ref.a), ("value", ""))
+        body = "secrets.EXAMPLE_KEY != '' && vars.EXAMPLE_ID != ''"
+        ref = ci.classify(body, {}, set(), 0)
+        self.assertEqual(ref.a, "false")
+        self.assertEqual(ref.b, "secrets.EXAMPLE_KEY, vars.EXAMPLE_ID")
+
+    def test_unsupported_constructs_are_named(self) -> None:
+        for body, named in [
+            ("fromJSON('[]')", "function fromJSON()"),
+            ("vars.EXAMPLE_ID < 2", "'<'"),
+            ("github.sha == 'x'", "github.sha"),
+            ('"double"', "cannot parse"),
+            ("(true", "unbalanced"),
+        ]:
+            with self.subTest(body=body):
+                with self.assertRaises(ci.Unsupported) as caught:
+                    ci.classify(body, {}, set(), 1)
+                self.assertIn(named, str(caught.exception))
+
+
+class StepConditionTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temporary = tempfile.TemporaryDirectory()
+        self.root = Path(self.temporary.name)
+        self.addCleanup(self.temporary.cleanup)
+
+    def parse(self, body: str):
+        return ci.parse_workflow(write_workflow(self.root, body))[0]
+
+    def test_env_gate_skips_steps_without_secrets(self) -> None:
+        job = self.parse(SECRET_GATED_WORKFLOW)
+        self.assertEqual([step.name for step in job.steps], ["Build"])
+        self.assertTrue(any("Configure token (if:" in s for s in job.skipped_uses))
+        self.assertFalse([step for step in job.steps if step.error])
+        self.assertIn(
+            "export EXAMPLE_CONFIGURED=false",
+            ci.template_exports(job.env_templates, "/run", job, {}),
+        )
+        self.assertTrue(any("secrets.EXAMPLE_KEY" in note for note in job.notes))
+
+    def test_true_gate_runs_the_step(self) -> None:
+        job = self.parse(SECRET_GATED_WORKFLOW.replace("== 'true'", "== 'FALSE'"))
+        names = [step.name for step in job.steps]
+        self.assertEqual(names, ["Configure token", "Build"])
+        # The gated step now reads a skipped `uses:` step, which fails loudly.
+        self.assertIn("uses:", job.steps[0].error)
+
+    def test_condition_it_cannot_decide_still_runs(self) -> None:
+        job = self.parse(
+            textwrap.dedent(
+                """
+                jobs:
+                  Build:
+                    steps:
+                    - name: Set flag
+                      run: echo "FLAG=on" >> "$GITHUB_ENV"
+                    - name: Flagged
+                      if: env.FLAG == 'on'
+                      run: echo flagged
+                    - name: Cleanup
+                      if: ${{ always() }}
+                      run: echo cleanup
+                """
+            )
+        )
+        self.assertEqual(len(job.steps), 3)
+        self.assertTrue(any("FLAG is only known at run time" in n for n in job.notes))
+        self.assertTrue(any("function always()" in n for n in job.notes))
+
+    def test_unsupported_job_env_fails_its_steps_by_name(self) -> None:
+        body = SECRET_GATED_WORKFLOW.replace("secrets.EXAMPLE_KEY", "matrix.key")
+        job = self.parse(body)
+        self.assertTrue(job.steps)
+        for step in job.steps:
+            self.assertIn("matrix.key", step.error)
+            self.assertIn("exit 2", ci.step_template_text(step))
+
+
 class JobOrderingTest(unittest.TestCase):
     def make(self, key, needs):
         return ci.Job(

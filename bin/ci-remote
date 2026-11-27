@@ -24,6 +24,7 @@ import argparse
 import configparser
 import hashlib
 import json
+import math
 import os
 import re
 import shlex
@@ -248,9 +249,11 @@ def _truthy(value) -> bool:
 #
 # GitHub splices an expression's value into the step's text before any shell
 # sees it. A left-in `${{ x }}` is a bash "bad substitution", so a step that
-# consumes one fails on a line that says nothing about why. Only property
-# lookups are supported. Anything else -- matrix, secrets, needs, a function or
-# an operator -- fails its step loudly: an empty expansion is how a gate ends up
+# consumes one fails on a line that says nothing about why. Property lookups
+# are rendered on the box; literals, secrets.* and vars.* combined with ==, !=,
+# !, && and || are folded here, since a local run has no secrets or variables
+# and both read as empty. Anything else -- matrix, needs, a function or another
+# operator -- fails its step loudly: an empty expansion is how a gate ends up
 # passing with zero subjects.
 
 EXPRESSION = re.compile(r"\$\{\{(.*?)\}\}")
@@ -269,7 +272,8 @@ class Ref:
     """One `${{ }}`, classified when the workflow is parsed.
 
     kind is "output" (steps.<a>.outputs.<b>), "env" (a), "github" (a),
-    "runner" (a) or "empty".
+    "runner" (a), "empty", or "value": folded to the string a, after reading
+    the absent secrets and vars listed in b.
     """
 
     kind: str
@@ -286,12 +290,212 @@ class Unsupported(Exception):
     pass
 
 
+# Expression semantics follow
+# https://docs.github.com/en/actions/reference/workflows-and-actions/expressions
+# Values are None (null), bool, float or str.
+NUMBER = r"-?(?:0[xX][0-9a-fA-F]+|(?:\d+\.?\d*|\.\d+)(?:[eE][+-]?\d+)?)"
+TOKEN = re.compile(
+    rf"\s*(?:(?P<str>'(?:[^']|'')*')|(?P<num>{NUMBER})"
+    r"|(?P<op>==|!=|&&|\|\||<=|>=|[!()<>\[\],])"
+    r"|(?P<path>[A-Za-z_][A-Za-z0-9_-]*(?:\.[A-Za-z_*][A-Za-z0-9_-]*)*))"
+)
+
+
+def _number(text: str) -> float:
+    sign, digits = (-1.0, text[1:]) if text.startswith("-") else (1.0, text)
+    if digits[:2] in ("0x", "0X"):
+        return sign * int(digits, 16)
+    return sign * float(digits)
+
+
+def _as_number(value) -> float:
+    # The docs' coercion table: null is 0, true 1, '' 0, other text NaN.
+    if value is None:
+        return 0.0
+    if isinstance(value, bool):
+        return 1.0 if value else 0.0
+    if isinstance(value, float):
+        return value
+    text = value.strip()
+    if not text:
+        return 0.0
+    return _number(text) if re.fullmatch(NUMBER, text) else float("nan")
+
+
+def _equal(left, right) -> bool:
+    # Mismatched types compare as numbers, and strings ignore case.
+    if type(left) is not type(right):
+        return _as_number(left) == _as_number(right)
+    if isinstance(left, str):
+        return left.casefold() == right.casefold()
+    return left == right
+
+
+def expr_truthy(value) -> bool:
+    # Falsy: false, 0, -0, NaN, '' and null.
+    if isinstance(value, float):
+        return not math.isnan(value) and value != 0
+    return bool(value)
+
+
+def expr_string(value) -> str:
+    if value is None:
+        return ""
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, float):
+        return str(int(value)) if value.is_integer() else repr(value)
+    return value
+
+
+class Expression:
+    """A recursive-descent evaluator for the subset this runner can fold.
+
+    Precedence, loosest first: ||, &&, == and !=, then !. `&&` and `||`
+    return an operand, not a bool, so `'' || 'x'` is 'x'.
+    """
+
+    def __init__(self, body: str, text: str, lookup) -> None:
+        self.text, self.lookup = text, lookup
+        self.tokens: list[tuple[str, str]] = []
+        pos = body.strip()
+        while pos:
+            match = TOKEN.match(pos)
+            if not match or not match.group(match.lastgroup or ""):
+                raise Unsupported(f"{text}: cannot parse {pos.strip()!r}")
+            kind = match.lastgroup or ""
+            self.tokens.append((kind, match.group(kind)))
+            pos = pos[match.end() :].strip()
+        self.at = 0
+
+    def evaluate(self):
+        value = self.disjunction()
+        if self.at != len(self.tokens):
+            self.fail(self.tokens[self.at][1])
+        return value
+
+    def fail(self, token: str):
+        raise Unsupported(f"{self.text}: {token!r} is not supported by this runner")
+
+    def peek(self) -> str | None:
+        return self.tokens[self.at][1] if self.at < len(self.tokens) else None
+
+    def take(self) -> tuple[str, str]:
+        if self.at >= len(self.tokens):
+            raise Unsupported(f"{self.text}: expression ends early")
+        self.at += 1
+        return self.tokens[self.at - 1]
+
+    def disjunction(self):
+        value = self.conjunction()
+        while self.peek() == "||":
+            self.take()
+            right = self.conjunction()
+            value = value if expr_truthy(value) else right
+        return value
+
+    def conjunction(self):
+        value = self.comparison()
+        while self.peek() == "&&":
+            self.take()
+            right = self.comparison()
+            value = right if expr_truthy(value) else value
+        return value
+
+    def comparison(self):
+        value = self.unary()
+        while self.peek() in ("==", "!="):
+            negate = self.take()[1] == "!="
+            value = _equal(value, self.unary()) != negate
+        return value
+
+    def unary(self):
+        if self.peek() == "!":
+            self.take()
+            return not expr_truthy(self.unary())
+        return self.primary()
+
+    def primary(self):
+        kind, token = self.take()
+        if token == "(" and kind == "op":
+            value = self.disjunction()
+            if self.peek() != ")":
+                raise Unsupported(f"{self.text}: unbalanced parentheses")
+            self.take()
+            return value
+        if kind == "str":
+            return token[1:-1].replace("''", "'")
+        if kind == "num":
+            return float(_number(token))
+        if kind == "path":
+            if self.peek() == "(":
+                raise Unsupported(f"{self.text}: function {token}() is not supported")
+            literal = {"true": True, "false": False, "null": None}
+            return literal[token] if token in literal else self.lookup(token)
+        self.fail(token)
+
+
+def static_lookup(text: str, reads: list[str], env: dict[str, str | None] | None):
+    """Resolve the operands a fold can know before the run starts.
+
+    secrets.* and vars.* are absent from a local run and read as '' -- the
+    value GitHub gives an unset secret. env.* resolves only where `env` is
+    passed, from values fixed before the job starts.
+    """
+
+    def lookup(path: str):
+        parts = path.split(".")
+        if parts[0] in ("secrets", "vars") and len(parts) == 2:
+            reads.append(path)
+            return ""
+        if parts[0] == "env" and len(parts) == 2 and env is not None:
+            if parts[1] not in env:
+                return ""
+            if env[parts[1]] is None:
+                raise Unsupported(f"{text}: {path} is only known at run time")
+            return env[parts[1]]
+        raise Unsupported(
+            f"{text}: {path} cannot be combined with operators by this runner"
+        )
+
+    return lookup
+
+
+def step_condition(
+    condition, job_env: dict[str, str | None], step_env: dict[str, str], earlier: list
+) -> bool:
+    """Decide a step's `if:` before the run, or raise Unsupported.
+
+    GitHub prefixes `success() &&` to a condition with no status function;
+    the job driver already stops at the first failure, so only the rest is
+    evaluated. An env.X that this step's own `env:` or an earlier step's
+    GITHUB_ENV may set is only known at run time.
+    """
+    if isinstance(condition, bool):
+        condition = "true" if condition else "false"
+    text = str(condition).strip()
+    wrapped = re.fullmatch(r"\$\{\{(.*)\}\}", text, re.DOTALL)
+    body = wrapped.group(1) if wrapped else text
+    if "${{" in body:
+        raise Unsupported(f"if: {text}: a partial ${{{{ }}}} is not supported")
+    env = dict(job_env)
+    for name in re.findall(r"\benv\.([A-Za-z_][A-Za-z0-9_]*)", body):
+        if name in step_env or any(
+            "GITHUB_ENV" in step.run and name in step.run for step in earlier
+        ):
+            env[name] = None
+    label = f"if: {text}"
+    return expr_truthy(Expression(body, label, static_lookup(label, [], env)).evaluate())
+
+
 def classify(expr: str, step_ids: dict[str, int], action_ids: set[str], index: int) -> Ref:
     """Classify one expression for the step at `index` (1-based; 0 = job level)."""
     body = expr.strip()
     text = "${{ " + body + " }}"
-    if not PROPERTY_PATH.match(body):
-        raise Unsupported(f"{text} is not a plain property lookup")
+    if not PROPERTY_PATH.match(body) or body.split(".")[0] in ("secrets", "vars"):
+        reads: list[str] = []
+        value = Expression(body, text, static_lookup(text, reads, None)).evaluate()
+        return Ref("value", text, expr_string(value), ", ".join(reads))
     parts = body.split(".")
     head = parts[0]
     if head == "steps":
@@ -417,6 +621,22 @@ def parse_workflow(path: Path) -> list[Job]:
 
         env = dict(workflow_env)
         env.update(_as_dict(spec.get("env")))
+        # Workflow and job env cannot read steps, so no step ids are needed.
+        try:
+            job_env_templates = {
+                name: parse_template(value, {}, set(), 0) for name, value in env.items()
+            }
+            job_error = None
+        except Unsupported as exc:
+            job_env_templates, job_error = {}, f"job env: {exc}"
+        known_env = {
+            name: (
+                "".join(p if isinstance(p, str) else p.a for p in template)
+                if all(isinstance(p, str) or p.kind == "value" for p in template)
+                else None
+            )
+            for name, template in job_env_templates.items()
+        }
 
         steps: list[Step] = []
         skipped: list[str] = []
@@ -437,11 +657,23 @@ def parse_workflow(path: Path) -> list[Job]:
                 if raw_step.get("id"):
                     action_ids.add(str(raw_step["id"]))
                 continue
-            if "if" in raw_step:
-                notes.append(
-                    f"step {label or len(steps) + 1!r} has an `if:` condition "
-                    "that is not evaluated here; it will run"
-                )
+            if "if" in raw_step and not job_error:
+                try:
+                    runs = step_condition(
+                        raw_step["if"], known_env, _as_dict(raw_step.get("env")), steps
+                    )
+                except Unsupported as exc:
+                    notes.append(
+                        f"step {label or len(steps) + 1!r} has an `if:` this "
+                        f"runner cannot evaluate ({exc}); it will run"
+                    )
+                else:
+                    if not runs:
+                        skipped.append(
+                            f"{label or '<unnamed>'} (if: {raw_step['if']} is "
+                            "false here)"
+                        )
+                        continue
             body = raw_step["run"]
             # YAML coerces bare `run: true` / `run: null` to Python scalars;
             # str() would then emit "True"/"None", which is not the command
@@ -473,14 +705,13 @@ def parse_workflow(path: Path) -> list[Job]:
 
         step_ids = {step.id: step.index for step in steps if step.id}
         empties: set[str] = set()
-        try:
-            job_env_templates = {
-                name: parse_template(value, step_ids, action_ids, 0)
-                for name, value in env.items()
-            }
-            job_error = None
-        except Unsupported as exc:
-            job_env_templates, job_error = {}, f"job env: {exc}"
+        absent: set[str] = set()
+        for template in job_env_templates.values():
+            absent.update(
+                ref.b
+                for ref in template_refs(template)
+                if ref.kind == "value" and ref.b
+            )
         for step in steps:
             try:
                 if job_error:
@@ -500,10 +731,20 @@ def parse_workflow(path: Path) -> list[Job]:
                 empties.update(
                     ref.text for ref in template_refs(template) if ref.kind == "empty"
                 )
+                absent.update(
+                    ref.b
+                    for ref in template_refs(template)
+                    if ref.kind == "value" and ref.b
+                )
         if empties:
             notes.append(
                 "expands to empty (no event payload, token, or earlier step "
                 "output here): " + ", ".join(sorted(empties))
+            )
+        if absent:
+            notes.append(
+                "reads as empty (a local run has no secrets or variables): "
+                + ", ".join(sorted(absent))
             )
 
         jobs.append(
@@ -1572,6 +1813,8 @@ def ref_word(ref: Ref, job_dir: str, job: Job, context: dict[str, str]) -> str:
         return f'"$(ci_remote_output {shlex.quote(path)} {shlex.quote(ref.b)})"'
     if ref.kind == "env":
         return '"${' + ref.a + '-}"'
+    if ref.kind == "value":
+        return shlex.quote(ref.a)
     if ref.kind == "github":
         if ref.a == "workspace":
             return '"$GITHUB_WORKSPACE"'

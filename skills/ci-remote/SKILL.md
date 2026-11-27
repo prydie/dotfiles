@@ -110,8 +110,12 @@ restores. Those are listed before each run; read that list. Consequences:
 - A job whose real work lives in an action (image build, artifact upload) has
   nothing left to run. `ci-remote jobs` shows that as "no runnable steps".
 
-A `strategy: matrix` cannot be expanded, and `if:` conditions are not
-evaluated — both are reported as warnings, and matrixed jobs must go to GitHub.
+A `strategy: matrix` cannot be expanded; it is reported as a warning, and
+matrixed jobs must go to GitHub. A step `if:` built from literals, `secrets.*`,
+`vars.*` and workflow or job `env.*` with `==`, `!=`, `!`, `&&`, `||` and
+parentheses is decided before the run, and a step it skips is listed as
+skipped. Any other step `if:` is not evaluated, so the step runs, with a
+warning.
 
 `${{ }}` expressions in `run:` and `env:` are evaluated when they are plain
 property lookups: `steps.<id>.outputs.<name>` (read from that step's
@@ -119,9 +123,13 @@ property lookups: `steps.<id>.outputs.<name>` (read from that step's
 `workflow`/`server_url`/`workspace`/`run_id`, and `runner.os`/`arch`/`temp`.
 `github.token`, `github.event.*` and the other event-derived values expand to
 empty, as does an output of a step that has not run — so a PR-scoped step
-widens to its no-PR behaviour. Those are listed before the run. Anything else
-(`matrix`, `secrets`, `needs`, functions, operators) fails its step with exit 2
-and a message naming the expression, rather than expanding to a silent empty.
+widens to its no-PR behaviour. Those are listed before the run. A local run
+has no secrets or variables, so `secrets.*` and `vars.*` read as empty, and
+literals, `secrets.*` and `vars.*` combined with `==`, `!=`, `!`, `&&`, `||`
+and parentheses are folded with GitHub's semantics (case-insensitive string
+comparison, `&&`/`||` return an operand). Anything else (`matrix`, `needs`,
+functions, other operators) fails its step with exit 2 and a message naming the
+expression, rather than expanding to a silent empty.
 
 **One host, one network.** GitHub runs each job on its own VM; here they share
 the box's network namespace. Jobs that bind fixed or weakly-randomised ports —
