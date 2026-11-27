@@ -291,7 +291,8 @@ class StepConditionTest(unittest.TestCase):
     def test_env_gate_skips_steps_without_secrets(self) -> None:
         job = self.parse(SECRET_GATED_WORKFLOW)
         self.assertEqual([step.name for step in job.steps], ["Build"])
-        self.assertTrue(any("Configure token (if:" in s for s in job.skipped_uses))
+        self.assertTrue(any("Configure token (if:" in s for s in job.skipped_if))
+        self.assertEqual(ci.coverage_record([job], frozenset())["skipped_if"], 1)
         self.assertFalse([step for step in job.steps if step.error])
         self.assertIn(
             "export EXAMPLE_CONFIGURED=false",
@@ -327,6 +328,44 @@ class StepConditionTest(unittest.TestCase):
         self.assertEqual(len(job.steps), 3)
         self.assertTrue(any("FLAG is only known at run time" in n for n in job.notes))
         self.assertTrue(any("function always()" in n for n in job.notes))
+
+    def test_true_decision_from_an_absent_secret_is_noted(self) -> None:
+        job = self.parse(
+            textwrap.dedent(
+                """
+                jobs:
+                  Build:
+                    steps:
+                    - name: Anonymous pulls
+                      if: secrets.EXAMPLE_KEY == ''
+                      run: echo anonymous
+                """
+            )
+        )
+        self.assertEqual(len(job.steps), 1)
+        self.assertTrue(any("runs because secrets.EXAMPLE_KEY" in n for n in job.notes))
+
+    def test_only_string_env_values_decide(self) -> None:
+        job = self.parse(
+            textwrap.dedent(
+                """
+                env:
+                  FLAG: yes
+                jobs:
+                  Build:
+                    steps:
+                    - name: Flagged
+                      if: env.FLAG == 'yes'
+                      run: echo flagged
+                    - name: Undefined
+                      if: env.UNSET == ''
+                      run: echo unset
+                """
+            )
+        )
+        self.assertEqual(len(job.steps), 2)
+        self.assertTrue(any("env.FLAG is only known" in n for n in job.notes))
+        self.assertTrue(any("env.UNSET is only known" in n for n in job.notes))
 
     def test_unsupported_job_env_fails_its_steps_by_name(self) -> None:
         body = SECRET_GATED_WORKFLOW.replace("secrets.EXAMPLE_KEY", "matrix.key")
@@ -3130,6 +3169,24 @@ class RecordedCoverageTest(unittest.TestCase):
         manifest = self.run_manifest(changed=True)
         self.assertEqual(manifest["jobs"], ["Unit"])
         self.assertEqual(manifest["coverage"]["unsupported"], [])
+
+    def test_a_job_gated_off_entirely_is_recorded_as_left_out(self) -> None:
+        workflow = self.WORKFLOW + textwrap.indent(
+            textwrap.dedent(
+                """
+                Deploy:
+                  runs-on: ubuntu-latest
+                  steps:
+                  - if: vars.EXAMPLE_ID != ''
+                    run: ./deploy
+                """
+            ),
+            "  ",
+        )
+        write_workflow(self.root, workflow)
+        manifest = self.run_manifest()
+        self.assertNotIn("Deploy", manifest["jobs"])
+        self.assertEqual(manifest["coverage"]["left_out"], ["Deploy"])
 
 
 if __name__ == "__main__":

@@ -216,6 +216,8 @@ class Job:
     continue_on_error: bool
     skipped_uses: list[str]
     notes: list[str]
+    # Run steps whose `if:` is false before the run starts.
+    skipped_if: list[str] = field(default_factory=list)
     workflow_name: str = ""
     env_templates: dict[str, Template] = field(default_factory=dict)
     # The job-level `if:`, stringified; --changed parses path gates from it.
@@ -327,7 +329,7 @@ def _equal(left, right) -> bool:
     if type(left) is not type(right):
         return _as_number(left) == _as_number(right)
     if isinstance(left, str):
-        return left.casefold() == right.casefold()
+        return left.lower() == right.lower()
     return left == right
 
 
@@ -440,18 +442,18 @@ def static_lookup(text: str, reads: list[str], env: dict[str, str | None] | None
 
     secrets.* and vars.* are absent from a local run and read as '' -- the
     value GitHub gives an unset secret. env.* resolves only where `env` is
-    passed, from values fixed before the job starts.
+    passed, from values the workflow or job `env:` fixes before the job starts.
     """
 
     def lookup(path: str):
         parts = path.split(".")
-        if parts[0] in ("secrets", "vars") and len(parts) == 2:
+        if parts[0] in ("secrets", "vars") and len(parts) == 2 and "*" not in path:
             reads.append(path)
             return ""
         if parts[0] == "env" and len(parts) == 2 and env is not None:
-            if parts[1] not in env:
-                return ""
-            if env[parts[1]] is None:
+            # An env.X the workflow does not define may come from a script or
+            # action writing GITHUB_ENV, which this runner cannot see.
+            if env.get(parts[1]) is None:
                 raise Unsupported(f"{text}: {path} is only known at run time")
             return env[parts[1]]
         raise Unsupported(
@@ -463,8 +465,10 @@ def static_lookup(text: str, reads: list[str], env: dict[str, str | None] | None
 
 def step_condition(
     condition, job_env: dict[str, str | None], step_env: dict[str, str], earlier: list
-) -> bool:
+) -> tuple[bool, list[str]]:
     """Decide a step's `if:` before the run, or raise Unsupported.
+
+    Returns the decision and the absent secrets and vars it read.
 
     GitHub prefixes `success() &&` to a condition with no status function;
     the job driver already stops at the first failure, so only the rest is
@@ -484,8 +488,9 @@ def step_condition(
             "GITHUB_ENV" in step.run and name in step.run for step in earlier
         ):
             env[name] = None
-    label = f"if: {text}"
-    return expr_truthy(Expression(body, label, static_lookup(label, [], env)).evaluate())
+    label, reads = f"if: {text}", []
+    value = Expression(body, label, static_lookup(label, reads, env)).evaluate()
+    return expr_truthy(value), reads
 
 
 def classify(expr: str, step_ids: dict[str, int], action_ids: set[str], index: int) -> Ref:
@@ -580,6 +585,9 @@ def parse_workflow(path: Path) -> list[Job]:
         raise Error(f"{path}: no jobs defined")
 
     workflow_env = _as_dict(document.get("env"))
+    raw_workflow_env = document.get("env")
+    if not isinstance(raw_workflow_env, dict):
+        raw_workflow_env = {}
     jobs: list[Job] = []
 
     for key, spec in raw_jobs.items():
@@ -629,10 +637,16 @@ def parse_workflow(path: Path) -> list[Job]:
             job_error = None
         except Unsupported as exc:
             job_env_templates, job_error = {}, f"job env: {exc}"
+        # PyYAML reads `yes` and `1.10` as YAML 1.1 bool and float, so only a
+        # value written as a string is trusted to decide a step `if:`.
+        raw_env = {str(k): v for k, v in raw_workflow_env.items()}
+        if isinstance(spec.get("env"), dict):
+            raw_env.update({str(k): v for k, v in spec["env"].items()})
         known_env = {
             name: (
                 "".join(p if isinstance(p, str) else p.a for p in template)
-                if all(isinstance(p, str) or p.kind == "value" for p in template)
+                if isinstance(raw_env.get(name), str)
+                and all(isinstance(p, str) or p.kind == "value" for p in template)
                 else None
             )
             for name, template in job_env_templates.items()
@@ -640,6 +654,8 @@ def parse_workflow(path: Path) -> list[Job]:
 
         steps: list[Step] = []
         skipped: list[str] = []
+        skipped_if: list[str] = []
+        absent: set[str] = set()
         action_ids: set[str] = set()
         actions: list[str] = []
         paths_filter_inputs: dict[str, str] = {}
@@ -659,7 +675,7 @@ def parse_workflow(path: Path) -> list[Job]:
                 continue
             if "if" in raw_step and not job_error:
                 try:
-                    runs = step_condition(
+                    runs, reads = step_condition(
                         raw_step["if"], known_env, _as_dict(raw_step.get("env")), steps
                     )
                 except Unsupported as exc:
@@ -668,12 +684,18 @@ def parse_workflow(path: Path) -> list[Job]:
                         f"runner cannot evaluate ({exc}); it will run"
                     )
                 else:
+                    absent.update(reads)
                     if not runs:
-                        skipped.append(
+                        skipped_if.append(
                             f"{label or '<unnamed>'} (if: {raw_step['if']} is "
                             "false here)"
                         )
                         continue
+                    if reads:
+                        notes.append(
+                            f"step {label or len(steps) + 1!r} runs because "
+                            f"{', '.join(reads)} read as empty here"
+                        )
             body = raw_step["run"]
             # YAML coerces bare `run: true` / `run: null` to Python scalars;
             # str() would then emit "True"/"None", which is not the command
@@ -705,12 +727,12 @@ def parse_workflow(path: Path) -> list[Job]:
 
         step_ids = {step.id: step.index for step in steps if step.id}
         empties: set[str] = set()
-        absent: set[str] = set()
         for template in job_env_templates.values():
             absent.update(
-                ref.b
+                read
                 for ref in template_refs(template)
                 if ref.kind == "value" and ref.b
+                for read in ref.b.split(", ")
             )
         for step in steps:
             try:
@@ -732,9 +754,10 @@ def parse_workflow(path: Path) -> list[Job]:
                     ref.text for ref in template_refs(template) if ref.kind == "empty"
                 )
                 absent.update(
-                    ref.b
+                    read
                     for ref in template_refs(template)
                     if ref.kind == "value" and ref.b
+                    for read in ref.b.split(", ")
                 )
         if empties:
             notes.append(
@@ -762,6 +785,7 @@ def parse_workflow(path: Path) -> list[Job]:
                 working_directory=job_workdir,
                 continue_on_error=_truthy(spec.get("continue-on-error")),
                 skipped_uses=skipped,
+                skipped_if=skipped_if,
                 notes=notes,
                 workflow_name=str(document.get("name") or path.name),
                 env_templates=job_env_templates,
@@ -2759,7 +2783,9 @@ def unsupported_notes(job: Job, evaluated: frozenset[str]) -> list[str]:
     return notes
 
 
-def coverage_record(jobs: list[Job], evaluated: frozenset[str]) -> dict:
+def coverage_record(
+    jobs: list[Job], evaluated: frozenset[str], left_out: list[Job] = ()
+) -> dict:
     """What a run of these jobs could not execute, recorded for later verdicts.
 
     A verdict read on its own -- or a `status --json` an agent branches on --
@@ -2768,6 +2794,8 @@ def coverage_record(jobs: list[Job], evaluated: frozenset[str]) -> dict:
     """
     return {
         "skipped_uses": sum(len(job.skipped_uses) for job in jobs),
+        "skipped_if": sum(len(job.skipped_if) for job in jobs),
+        "left_out": [job.key for job in left_out],
         "unsupported": sorted(
             {note for job in jobs for note in unsupported_notes(job, evaluated)}
         ),
@@ -2781,7 +2809,7 @@ def report_fidelity(
     for job in jobs:
         for note in unsupported_notes(job, evaluated):
             stream.write(f"  ! {job.key}: {note}\n")
-        for skipped in job.skipped_uses:
+        for skipped in job.skipped_uses + job.skipped_if:
             stream.write(f"  - {job.key}: skipping {skipped}\n")
         if not job.steps:
             stream.write(f"  - {job.key}: no runnable steps\n")
@@ -2832,7 +2860,7 @@ def cmd_jobs(args: argparse.Namespace) -> int:
     skipped = [
         job
         for job in jobs
-        if job.skipped_uses or job.notes or job.if_condition
+        if job.skipped_uses or job.skipped_if or job.notes or job.if_condition
     ]
     if skipped:
         print("\nnot executed here:")
@@ -2890,6 +2918,16 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"ci-remote: workflow {workflow.relative_to(repo_root)}")
     print(f"ci-remote: jobs {' '.join(job.key for job in jobs)}")
     report_fidelity(jobs, sys.stdout, settled)
+    # A default run drops step-less jobs; one emptied by step `if:`s would run
+    # on GitHub, so say it was left out rather than let it vanish.
+    left_out = (
+        []
+        if args.job or args.changed
+        else [job for job in all_jobs if not job.steps and job.skipped_if]
+    )
+    for job in left_out:
+        sys.stdout.write(f"  ! {job.key}: left out, every run step is gated off here\n")
+    report_fidelity(left_out, sys.stdout)
 
     # Reclaim before measuring: on a host whose disk is full of dead runs, the
     # floor check would otherwise refuse the run that would have freed them.
@@ -2957,7 +2995,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         "created": int(time.time()),
         # Recorded at launch so a verdict read later still knows what the run
         # could not execute.
-        "coverage": coverage_record(jobs, settled),
+        "coverage": coverage_record(jobs, settled, left_out),
     }
     save_manifest(manifest)
 
@@ -3086,6 +3124,16 @@ def summarise(host: Host, manifest: dict, tail: int) -> int:
         print(
             f"ci-remote: NOT covered — {coverage['skipped_uses']} `uses:` step(s) "
             "skipped (checkout, toolchain setup, cache restore)"
+        )
+    if coverage.get("skipped_if"):
+        print(
+            f"ci-remote: NOT covered — {coverage['skipped_if']} run step(s) "
+            "skipped by an `if:` that is false here"
+        )
+    if coverage.get("left_out"):
+        print(
+            "ci-remote: NOT covered — jobs left out, every run step gated off: "
+            + ", ".join(coverage["left_out"])
         )
     if coverage.get("unsupported"):
         print(

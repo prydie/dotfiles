@@ -379,8 +379,11 @@ matrix` cannot be expanded, and is reported as a warning. A step `if:` is
 decided before the run when it uses only literals, `secrets.*`, `vars.*` and
 workflow or job `env.*` with `==`, `!=`, `!`, `&&`, `||` and parentheses; a
 local run has no secrets or variables, so both read as empty and a step gated
-on them is listed as skipped. Any other step `if:`, and a job `if:` outside
-`--changed`, is not evaluated: the step or job runs, with a warning.
+on them is listed as skipped, as is a job left with no run step. A step that
+runs only because a secret or variable is empty says so. Any other step `if:`
+-- including one reading an `env.*` that workflow or job `env:` does not set
+as a string -- and a job `if:` outside `--changed`, is not evaluated: the step
+or job runs, with a warning.
 
 `config/ci-remote/hosts.conf` is a template only — this repo is public, so real
 hosts, mount points and cache paths go in the untracked

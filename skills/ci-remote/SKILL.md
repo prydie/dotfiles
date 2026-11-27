@@ -113,9 +113,11 @@ restores. Those are listed before each run; read that list. Consequences:
 A `strategy: matrix` cannot be expanded; it is reported as a warning, and
 matrixed jobs must go to GitHub. A step `if:` built from literals, `secrets.*`,
 `vars.*` and workflow or job `env.*` with `==`, `!=`, `!`, `&&`, `||` and
-parentheses is decided before the run, and a step it skips is listed as
-skipped. Any other step `if:` is not evaluated, so the step runs, with a
-warning.
+parentheses is decided before the run. A step it skips, and a job left with
+no run step, is listed and counted as not covered; a step that runs only
+because a secret or variable is empty says so. Any other step `if:`, including
+one reading an `env.*` that workflow or job `env:` does not set as a string, is
+not evaluated, so the step runs, with a warning.
 
 `${{ }}` expressions in `run:` and `env:` are evaluated when they are plain
 property lookups: `steps.<id>.outputs.<name>` (read from that step's
