@@ -1166,6 +1166,7 @@ tools::install_codex_superpowers_optional() {
 AI_SKILL_SOURCES=(
   "mattpocock/skills:grill-me grilling grill-with-docs domain-modeling diagnosing-bugs resolving-merge-conflicts codebase-design writing-great-skills prototype handoff tdd research"
   "AminBlg/SimpleEnglish:simple-english"
+  "alex-emery/claude:demo"
 )
 
 tools::install_ai_skills() {
