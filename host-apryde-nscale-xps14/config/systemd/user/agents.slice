@@ -12,8 +12,8 @@ MemoryAccounting=yes
 # This is the 64 GiB laptop (apryde-nscale-xps14): allow the agent slice up to
 # half of system RAM, with the soft throttle just below the hard cap. Agent
 # working sets are largely shmem/anon (unswappable), so RAM headroom beats
-# reclaim-thrashing against a small swap allowance. The 32 GiB desktop keeps the
-# conservative base limits (16G/24G) — do NOT raise those there.
+# reclaim-thrashing against a small swap allowance. nks-agent-tests.slice is a
+# sibling with its own laptop override; size the two together.
 MemoryHigh=30G
 MemoryMax=32G
 MemorySwapMax=2G

@@ -276,13 +276,16 @@ checkpoints do not require another manual remote-session registration.
 
 Interactive `codex`, `claude`, and `gemini` commands run through `agent-run`.
 Their processes and ordinary local children share `agents.slice`, which caps
-them at four CPUs and 24 GiB of memory, and gives them less CPU and I/O weight
-than interactive desktop applications. The managed Codex app-server and
+them in CPU and memory, and gives them less CPU and I/O weight than
+interactive desktop applications. The managed Codex app-server and
 restored tmux sessions use the same launcher.
 
 Run agent-initiated tests and compile-heavy validation through `agent-test-run`.
-It places work in `nks-agent-tests.slice`, which caps the aggregate at six CPUs,
-with a 20 GiB memory soft limit and 28 GiB hard limit. Agent shells route Go
+It places work in `nks-agent-tests.slice`, a sibling of `agents.slice` with its
+own CPU and memory caps. The base slice files size both for `andrew-desktop`;
+each other host overrides them under `host-<hostname>/config/systemd/user/`,
+and the two slices on one host must fit in its RAM together with the desktop
+and the local kind clusters. Agent shells route Go
 build, generate, test and vet
 commands; validation-oriented `make` targets; Ginkgo; `golangci-lint`;
 `govulncheck`; and TLC through that runner automatically. A focused

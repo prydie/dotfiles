@@ -1,0 +1,15 @@
+[Unit]
+Description=Resource-bounded NKS agent test workloads
+
+[Slice]
+# This 16-CPU, 64 GiB laptop also runs the desktop, the local kind clusters
+# (about 13 GiB, outside the user slices) and agents.slice (32G max). Keep this
+# sibling slice small enough that the three fit in RAM together.
+CPUQuota=400%
+CPUWeight=10
+IOWeight=10
+MemoryAccounting=yes
+MemoryHigh=14G
+MemoryMax=16G
+MemorySwapMax=2G
+TasksMax=1024
