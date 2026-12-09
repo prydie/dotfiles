@@ -1051,12 +1051,32 @@ os::ubuntu::install_packages_dev() {
     vscode-langservers-extracted \
     yaml-language-server
   tools::install_claude_code
+  tools::install_antigravity
   tools::install_codex_superpowers_optional
   if ! python3 "${_ROOT}/bin/agent-sessions" install-hooks; then
     log::e "Agent session hooks were not installed; rerun make agent-session-hooks"
   fi
   tools::verify_dev_cli
 }
+
+tools::install_antigravity() (
+  set -euo pipefail
+  if [ "$(uname -s)" = Linux ] && command -v apparmor_parser >/dev/null 2>&1; then
+    sudo install -m 0644 "${_ROOT}/config/apparmor/agy" /etc/apparmor.d/agy
+    sudo apparmor_parser -r /etc/apparmor.d/agy
+  fi
+  if [ -x "${HOME}/.local/bin/agy" ]; then
+    log::f "Antigravity CLI already installed (self-updating)"
+    return 0
+  fi
+
+  local installer
+  installer="$(mktemp)"
+  trap 'rm -f "${installer}"' EXIT
+  curl -fsSL https://antigravity.google/cli/install.sh -o "${installer}"
+  bash "${installer}" --dir "${HOME}/.local/bin"
+  test -x "${HOME}/.local/bin/agy"
+)
 
 tools::install_claude_code() {
   # Claude Code's native installer owns ~/.local/bin/claude (a symlink into

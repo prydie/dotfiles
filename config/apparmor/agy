@@ -1,0 +1,8 @@
+# Permit Antigravity's native terminal sandbox to create user namespaces.
+abi <abi/4.0>,
+include <tunables/global>
+
+profile antigravity-cli @{HOME}/.local/bin/agy flags=(unconfined) {
+  userns,
+  include if exists <local/agy>
+}
