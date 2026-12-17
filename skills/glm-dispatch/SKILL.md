@@ -62,17 +62,24 @@ reflexively is worse than not having the option.
 ## The invocation
 
 ```bash
-opencode run --auto --pure "<task>" < /dev/null
+cd "$TREE" && OPENCODE_DISABLE_PROJECT_CONFIG=1 \
+  opencode run --auto --standalone "<task>" < /dev/null
 ```
 
-Every element is load-bearing, and **each failure below is silent**:
+This is the opencode 2.x form; 2.x removed `--pure` and `--dir`. Every element
+is load-bearing, and **each failure below is silent**:
 
 | Element | Without it |
 |---|---|
 | `--auto` | Headless has no TTY, so every `"ask"` rule **auto-rejects**. The run dies on its first gated tool call. |
-| `--pure` | Plugins in the target tree **execute on your host**. |
+| `--standalone` | The run attaches to the shared background server (`opencode serve --service`), which loaded its config when it started. Client-side `OPENCODE_CONFIG` and `OPENCODE_DISABLE_PROJECT_CONFIG` **never reach it**, so a permission overlay is silently dropped. |
+| `OPENCODE_DISABLE_PROJECT_CONFIG=1` | Config and plugins in the target tree load, and **plugins execute on your host**. |
 | `< /dev/null` | Hangs forever, at near-zero CPU, with no output. Looks alive; is not. |
-| `--dir <path>` | Runs against your cwd rather than the tree you meant. |
+| `cd "$TREE"` | Runs against your cwd rather than the tree you meant. |
+
+Measured on 2.5.1: with `no-write.json` but no `--standalone`, GLM ran
+`touch` through bash and wrote a file with the write tool. With `--standalone`
+the same prompt found neither tool in its toolset.
 
 `--dangerously-skip-permissions` is **not a real flag**. yargs ignores unknown
 options silently, so passing it does nothing and the run stays fully gated.
@@ -81,9 +88,9 @@ The real flag is `--auto`.
 ### Useful additions
 
 ```bash
---dir /path/to/tree        # run somewhere else
---variant low|high|max     # reasoning effort (this config defines all three)
 -m provider/model          # override the model; see `opencode models`
+-m provider/model#max      # pick a reasoning variant (low|high|max where the config defines them)
+--archived                 # keep scripted sessions out of the session list
 --continue                 # continue the last session
 --session <id> --fork      # branch off a specific session
 --format json              # raw JSON events, for scripting
@@ -129,8 +136,8 @@ personal config rather than replacing it, so providers and API keys are
 inherited and an overlay only has to state permissions. Later rules win.
 
 ```bash
-OPENCODE_CONFIG=~/.dotfiles/skills/glm-dispatch/read-only.json \
-  opencode run --auto --pure --dir "$TREE" "<task>" < /dev/null
+cd "$TREE" && OPENCODE_CONFIG=~/.dotfiles/skills/glm-dispatch/read-only.json \
+  OPENCODE_DISABLE_PROJECT_CONFIG=1 opencode run --auto --standalone "<task>" < /dev/null
 ```
 
 | Overlay | Tools left | Use for |
@@ -153,9 +160,10 @@ Codex's OS-level sandbox, or run opencode in a container.
 
 One more thing no overlay can do: **project config in the target tree wins over
 `OPENCODE_CONFIG`.** An `opencode.json` there can flip `edit: deny` back to
-`allow` and inject its own system instructions. Before running against a tree
-you do not control, rename `opencode.json`, `opencode.jsonc`, and `.opencode`
-out of the way.
+`allow` and inject its own system instructions. `OPENCODE_DISABLE_PROJECT_CONFIG=1`
+stops it loading, but only on a `--standalone` run. Before running against a
+tree you do not control, also rename `opencode.json`, `opencode.jsonc`, and
+`.opencode` out of the way.
 
 For write-capable work, prefer a disposable clone or a worktree you own over the
 user's live checkout — and note that a `git worktree` shares `.git/config` with
@@ -167,7 +175,8 @@ Runs can take tens of minutes. Background the run and block on its **recorded
 PID**:
 
 ```bash
-opencode run --auto --pure --dir "$TREE" "$PROMPT" > out.md 2> err.txt < /dev/null &
+(cd "$TREE" && OPENCODE_DISABLE_PROJECT_CONFIG=1 \
+  exec opencode run --auto --standalone "$PROMPT") > out.md 2> err.txt < /dev/null &
 pid=$!
 wait "$pid"; rc=$?
 echo "exited rc=$rc; out $(wc -c < out.md) bytes"
@@ -178,7 +187,7 @@ goes wrong, all observed live:
 
 - **`pgrep -f 'opencode run …'` matches the watcher itself** — the pattern text
   sits in the watcher's own command line, so the loop never exits. If a pattern
-  is truly unavoidable, break the self-match: `'opencode run --auto --pur[e]'`.
+  is truly unavoidable, break the self-match: `'opencode run --auto --standalon[e]'`.
 - **Iteration caps** (`[ $n -lt 20 ]`) report "still running" and quit early. A
   legitimate run can exceed any cap you pick.
 - **`kill -0` succeeds on zombies**, so a PID-liveness loop can spin forever on
@@ -202,7 +211,9 @@ A provider only exposes the models it declares, so `provider/some-model` fails
 if that provider block does not list it. Endpoints here have moved more than
 once — trust `opencode models` over any URL written down, including in this
 file. Config lives at `~/.config/opencode/opencode.jsonc` (machine-local, not in
-the dotfiles repo) and reads its key from the environment via `~/.zshenv.local`.
+the dotfiles repo) and reads each provider's key from a `{file:...}` reference.
+The background server keeps the config and keys it read at start: after changing
+either, run `opencode service restart`.
 
 ## Boundaries
 
