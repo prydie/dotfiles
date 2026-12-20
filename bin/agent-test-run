@@ -340,7 +340,6 @@ run_named() {
         --collect \
         --wait \
         --pipe \
-        --same-dir \
         --slice=nks-agent-tests.slice \
         --unit="$unit" \
         --service-type=exec \
@@ -352,7 +351,8 @@ run_named() {
         "$agent_test_env_exec" \
         "$caller_environment" \
         "$caller_command_line" \
-        "$command_arg_offset" &
+        "$command_arg_offset" \
+        "/proc/$$/cwd" &
     if [ "${NKS_AGENT_TEST_SIGNAL_DURING_PID_PUBLICATION:-}" = 1 ]; then
         kill -TERM "$$"
     fi

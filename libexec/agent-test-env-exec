@@ -12,9 +12,9 @@ from pathlib import Path
 AGENT_TEST_PROCS = 4
 
 def main() -> int:
-    if len(sys.argv) != 4:
+    if len(sys.argv) != 5:
         print(
-            "agent-test-env-exec: expected ENVIRON_PATH CMDLINE_PATH ARG_OFFSET",
+            "agent-test-env-exec: expected ENVIRON_PATH CMDLINE_PATH ARG_OFFSET CWD_PATH",
             file=sys.stderr,
         )
         return 2
@@ -66,6 +66,10 @@ def main() -> int:
     if not command:
         print("agent-test-env-exec: caller command line has no command", file=sys.stderr)
         return 2
+    # The caller's working directory arrives as its /proc/<pid>/cwd link rather
+    # than through systemd-run --same-dir: systemd cannot carry a directory
+    # name that contains a newline and fails such a unit at chdir (status 200).
+    os.chdir(sys.argv[4])
     os.execvpe(command[0], command, environment)
 
 

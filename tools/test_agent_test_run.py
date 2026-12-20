@@ -64,6 +64,7 @@ class AgentTestRunTest(unittest.TestCase):
                 if [ "$1" = "--" ]; then
                     shift
                     printf '%s\\n' "$@" > "$EXEC_CAPTURE"
+                    cd /
                     if [ "${FAKE_SYSTEMD_RUN_CRASH:-}" = 1 ]; then
                         "$@" </dev/null >/dev/null 2>&1 &
                         printf '%s\\n' "$!" > "$CHILD_PID"
@@ -274,7 +275,6 @@ class AgentTestRunTest(unittest.TestCase):
                 "--collect",
                 "--wait",
                 "--pipe",
-                "--same-dir",
                 "--slice=nks-agent-tests.slice",
                 "--service-type=exec",
                 "--property=KillMode=control-group",
@@ -283,6 +283,37 @@ class AgentTestRunTest(unittest.TestCase):
         )
         command = self.exec_capture.read_text(encoding="utf-8").splitlines()
         self.assertNotIn("hello world", command)
+
+    def test_service_runs_in_the_caller_directory_even_with_a_newline(
+        self,
+    ) -> None:
+        caller_directory = self.root / "work\ntree"
+        caller_directory.mkdir()
+        self.write_executable(
+            "where",
+            """
+            #!/bin/sh
+            pwd -P > "$WHERE_CAPTURE"
+            """,
+        )
+        where_capture = self.root / "where"
+        environment = self.environment()
+        environment["WHERE_CAPTURE"] = str(where_capture)
+
+        result = subprocess.run(
+            [str(SCRIPT), "where"],
+            cwd=caller_directory,
+            env=environment,
+            text=True,
+            capture_output=True,
+            check=False,
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(
+            where_capture.read_text(encoding="utf-8"),
+            f"{caller_directory.resolve()}\n",
+        )
 
     def test_service_imports_caller_environment_by_name_without_logging_values(
         self,
