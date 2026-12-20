@@ -1,0 +1,22 @@
+[Unit]
+Description=opencode background server (agent sessions)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+# Every tool command an opencode session runs is a child of this server, so
+# placing the server in agents.slice caps the memory, CPU and tmpfs pages of
+# all agent work together. A runaway build is throttled or OOM-killed inside
+# the slice instead of starving the desktop, sshd and tailscaled.
+Slice=agents.slice
+# The mise shim needs mise on PATH, which a user unit does not inherit.
+Environment="PATH=%h/.local/share/mise/shims:%h/.local/bin:%h/bin:/usr/local/bin:/usr/bin:/bin"
+# Keep agent scratch on disk: /tmp is emptied at boot and /dev/shm is RAM.
+Environment="TMPDIR=%h/.cache/agent-tmp/opencode"
+ExecStartPre=/usr/bin/mkdir -p %h/.cache/agent-tmp/opencode
+ExecStart=%h/.local/share/mise/shims/opencode serve --service
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target

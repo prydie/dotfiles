@@ -194,3 +194,19 @@ Recommended review loop for Home Assistant dashboards:
 1. Apply dashboard config with `uv run bin/ha dashboard set-config ...`
 2. Capture the page with `bin/webshot --clone-user-data-dir-from ...`
 3. Inspect the resulting image and iterate on layout/content.
+
+## opencode server
+
+`config/systemd/user/opencode-server.service` runs `opencode serve --service`
+inside `agents.slice`. Every opencode tool command is a child of that server,
+so the slice's memory and CPU caps bound all opencode agent work, including
+`/dev/shm` pages it writes. A runaway build is then killed inside the slice
+instead of freezing the host. Install it on a machine that runs opencode
+agents:
+
+```bash
+ln -sf ~/.dotfiles/config/systemd/user/opencode-server.service ~/.config/systemd/user/
+systemctl --user daemon-reload
+opencode service stop
+systemctl --user enable --now opencode-server.service
+```
